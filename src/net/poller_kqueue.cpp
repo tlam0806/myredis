@@ -1,0 +1,91 @@
+#include "net/poller.hpp"
+
+#include <sys/types.h>
+#include <sys/event.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <ctime>
+#include <system_error>
+
+namespace myredis::net {
+namespace {
+
+constexpr int kMaxBatch = 256;
+
+[[noreturn]] void fail(const char* what) {
+    throw std::system_error(errno, std::generic_category(), what);
+}
+
+// kqueue has one filter per direction. We always register both filters and
+// toggle them with EV_ENABLE / EV_DISABLE, which keeps add() and modify()
+// identical and makes remove() always valid.
+void set_filters(int kq, int fd, bool want_read, bool want_write) {
+    struct kevent changes[2];
+    EV_SET(&changes[0], fd, EVFILT_READ, EV_ADD | (want_read ? EV_ENABLE : EV_DISABLE), 0, 0,
+           nullptr);
+    EV_SET(&changes[1], fd, EVFILT_WRITE, EV_ADD | (want_write ? EV_ENABLE : EV_DISABLE), 0, 0,
+           nullptr);
+    if (::kevent(kq, changes, 2, nullptr, 0, nullptr) < 0) fail("kevent(add)");
+}
+
+}  // namespace
+
+Poller::Poller() : fd_(::kqueue()) {
+    if (fd_ < 0) fail("kqueue");
+}
+
+Poller::~Poller() { ::close(fd_); }
+
+void Poller::add(int fd, bool want_read, bool want_write) {
+    set_filters(fd_, fd, want_read, want_write);
+}
+
+void Poller::modify(int fd, bool want_read, bool want_write) {
+    set_filters(fd_, fd, want_read, want_write);
+}
+
+void Poller::remove(int fd) {
+    struct kevent changes[2];
+    EV_SET(&changes[0], fd, EVFILT_READ, EV_DELETE, 0, 0, nullptr);
+    EV_SET(&changes[1], fd, EVFILT_WRITE, EV_DELETE, 0, 0, nullptr);
+    // Errors are ignored: close() also drops the filters, so there is nothing
+    // useful to do if they are already gone.
+    (void)::kevent(fd_, changes, 2, nullptr, 0, nullptr);
+}
+
+int Poller::wait(std::span<Event> out, int timeout_ms) {
+    if (out.empty()) return 0;
+    struct kevent evs[kMaxBatch];
+    const int cap = static_cast<int>(std::min<std::size_t>(out.size(), kMaxBatch));
+
+    timespec ts{};
+    timespec* tsp = nullptr;
+    if (timeout_ms >= 0) {
+        ts.tv_sec = timeout_ms / 1000;
+        ts.tv_nsec = static_cast<long>(timeout_ms % 1000) * 1'000'000L;
+        tsp = &ts;
+    }
+
+    const int n = ::kevent(fd_, nullptr, 0, evs, cap, tsp);
+    if (n < 0) {
+        if (errno == EINTR) return 0;
+        fail("kevent(wait)");
+    }
+    for (int i = 0; i < n; ++i) {
+        const struct kevent& k = evs[i];
+        // EV_EOF on the read filter is reported as readable: read() returns 0
+        // and the caller closes the connection.
+        out[i] = Event{
+            .fd = static_cast<int>(k.ident),
+            .readable = k.filter == EVFILT_READ,
+            .writable = k.filter == EVFILT_WRITE,
+            .error = (k.flags & EV_ERROR) != 0,
+        };
+    }
+    return n;
+}
+
+}  // namespace myredis::net

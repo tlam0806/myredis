@@ -6,13 +6,17 @@
 #include <unordered_map>
 
 #include "net/poller.hpp"
+#include "store/store.hpp"
 
 namespace myredis {
 
 struct Connection {
     std::string in;   // received bytes not yet consumed by the parser
     std::string out;  // reply bytes not yet written to the socket
+    bool want_read = true;
     bool want_write = false;
+    // No more input will be handled; close as soon as `out` has been sent.
+    bool closing = false;
 };
 
 // Single-threaded event loop (phase 1). In phase 3 there will be one of these
@@ -42,6 +46,7 @@ private:
     net::Poller poller_;
     // TODO(phase 2): a flat array indexed by fd is faster than a hash map here.
     std::unordered_map<int, Connection> conns_;
+    Store store_;  // shared by all connections of this server
     std::atomic<bool> running_{true};
 };
 

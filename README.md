@@ -25,6 +25,7 @@ cmake --preset release && cmake --build --preset release                        
 redis-cli -p 6380 ping               # hiện trả "ERR not implemented yet" cho tới khi xong giai đoạn 1
 ./build/release/myredis_bench        # micro-benchmark (baseline std::unordered_map)
 scripts/bench_vs_redis.sh            # so với Redis thật (sau khi có GET/SET)
+scripts/bench.py                     # đo kỹ: tự bật server, 5 vòng xen kẽ, CPU mỗi request (~8 phút)
 ```
 
 Port mặc định là 6380 để chạy song song với Redis thật ở 6379.

@@ -1,0 +1,4 @@
+# Tell clangd where CMake writes compile_commands.json (include paths, flags).
+# Run `cmake --preset debug` once so the file exists.
+CompileFlags:
+  CompilationDatabase: build/debug

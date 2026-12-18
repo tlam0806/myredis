@@ -59,49 +59,72 @@ void Server::accept_all() {
     }
 }
 
+// Called when `fd` is readable. Returns false if the connection was closed
+// (`c` is then destroyed: don't touch it).
+//
+//  - Read what has arrived into c.in. The socket is non-blocking.
+//  - Let handle_input() run the complete commands, then send the replies.
+//  - read() == 0: the client is done sending, but may still be reading. Answer
+//    the commands it already sent, then close.
+//  - handle_input() == false: send the error reply, then close.
+//  - Any real read error: close right away.
+//  - epoll may report a hang-up as readable even if we stopped asking for
+//    reads, so this can be called while c.closing is already set.
 bool Server::on_readable(int fd, Connection& c) {
+    if (c.closing) {
+        return flush(fd, c);
+    }
     char buf[16 * 1024];
-    for (;;) {
-        const ssize_t n = ::read(fd, buf, sizeof buf);
+    while (true) {
+        ssize_t n = read(fd, buf, sizeof(buf));
         if (n > 0) {
-            c.in.append(buf, static_cast<std::size_t>(n));
+            c.in.append(buf, n);
             continue;
         }
-        if (n == 0) {  // peer closed
+        if (n == 0) {
+            c.closing = true;
+            break;
+        }
+        if (n == -1) {
+            if (errno == EAGAIN) break;
             close_conn(fd);
             return false;
         }
-        if (errno == EINTR) continue;
-        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-        close_conn(fd);
-        return false;
     }
-    handle_input(c.in, c.out);
-    return c.out.empty() ? true : flush(fd, c);
+    if (!handle_input(c.in, c.out, store_)) c.closing = true;
+    return flush(fd, c);
 }
 
+// Sends as much of c.out as the socket accepts right now. Returns false if the
+// connection was closed (`c` is then destroyed: don't touch it).
+//
+//  - write() may accept only part of the data, or nothing (EAGAIN). Keep the
+//    rest in c.out and let the poller tell us when to continue; never block or
+//    retry in a loop, other clients are waiting.
+//  - c.closing and nothing left to send: close.
+//  - Keep the poller's interest (want_read / want_write) up to date, and call
+//    poller_.modify() only when it changes. The poller is level-triggered:
+//    asking for something that is always ready makes run() spin at 100% CPU.
 bool Server::flush(int fd, Connection& c) {
-    std::size_t off = 0;
-    while (off < c.out.size()) {
-        const ssize_t n = ::write(fd, c.out.data() + off, c.out.size() - off);
-        if (n > 0) {
-            off += static_cast<std::size_t>(n);
-            continue;
+    while (c.out.size()) {
+        ssize_t n = write(fd, c.out.data(), c.out.size());
+        if (n == -1) {
+            if (errno == EAGAIN) break;
+            close_conn(fd);
+            return false;
         }
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-        close_conn(fd);
-        return false;
+        c.out.erase(0, n);
     }
-    c.out.erase(0, off);
-
-    // Only ask for write readiness while there is something left to send;
-    // otherwise a level-triggered poller would wake us up constantly.
-    const bool want = !c.out.empty();
-    if (want != c.want_write) {
-        poller_.modify(fd, /*want_read=*/true, want);
-        c.want_write = want;
+    c.want_write = !c.out.empty();
+    if (c.closing) {
+        if (c.out.empty()) {
+            close_conn(fd);
+            return false;
+        } else {
+            c.want_read = false;
+        }
     }
+    poller_.modify(fd, c.want_read, c.want_write);
     return true;
 }
 

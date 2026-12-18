@@ -35,8 +35,10 @@ endfunction()
 # ---- core library ---------------------------------------------------------
 add_library(myredis_core
   src/net/socket.cpp
+  src/protocol/resp.cpp
   src/server/server.cpp
   src/server/handler.cpp
+  src/store/store.cpp
 )
 # The readiness backend is picked at compile time: one implementation per OS,
 # no virtual dispatch.
@@ -68,6 +70,9 @@ if(MYREDIS_BUILD_TESTS)
   enable_testing()
   add_executable(myredis_tests
     tests/test_poller.cpp
+    tests/test_resp.cpp
+    tests/test_handler.cpp
+    tests/test_store.cpp
     tests/test_server_smoke.cpp
   )
   target_link_libraries(myredis_tests PRIVATE myredis_core GTest::gtest_main)

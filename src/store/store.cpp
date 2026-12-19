@@ -1,4 +1,3 @@
-#include <memory> 
 #include "store/store.hpp"
 #include "util/parse_int.hpp"
 
@@ -11,7 +10,7 @@ Store::TimePoint Store::real_now() {
 }
 
 void Store::set(std::string_view key, std::string_view value) {
-    map[std::string(key)] = Entry{std::string(value), std::nullopt};
+    *map.try_emplace(key).first = Entry{std::string(value), std::nullopt};
 }
 
 std::optional<std::string_view> Store::get(std::string_view key) {
@@ -24,7 +23,7 @@ std::optional<std::string_view> Store::get(std::string_view key) {
 
 bool Store::del(std::string_view key) {
     find(key);
-    return map.erase(std::string(key));
+    return map.erase(key);
 }
 
 bool Store::exists(std::string_view key) {
@@ -33,8 +32,8 @@ bool Store::exists(std::string_view key) {
 
 std::variant<std::int64_t, Store::IncrError> Store::incr(std::string_view key) {
     find(key);
-    auto [it, inserted] = map.try_emplace(std::string(key), std::to_string(0), std::nullopt);
-    std::string& str = it->second.value;
+    auto [entry, inserted] = map.try_emplace(key, std::to_string(0), std::nullopt);
+    std::string& str = entry->value;
     const std::optional<std::int64_t> value = parse_int(str);
     if (!value) {
         return IncrError::kNotAnInteger;
@@ -53,7 +52,7 @@ bool Store::expire(std::string_view key, std::chrono::milliseconds ttl) {
         return false;
     }
     if (ttl.count() <= 0) {
-        map.erase(std::string(key));
+        map.erase(key);
         return true;
     }
     entry->expires_at = now_() + ttl;
@@ -74,16 +73,15 @@ std::variant<std::chrono::milliseconds, Store::NoExpiry, Store::NoSuchKey> Store
 }
 
 Store::Entry* Store::find(std::string_view key) {
-    auto it = map.find(std::string(key));
-    if (it == map.end()) {
+    Entry* entry = map.find(key);
+    if (entry == nullptr) {
         return nullptr;
     }
-    Entry& entry = it->second;
-    if (entry.expires_at && *entry.expires_at <= now_()) {
-        map.erase(it);
+    if (entry->expires_at && *entry->expires_at <= now_()) {
+        map.erase(key);  // a second lookup: the table has no erase by position
         return nullptr;
     }
-    return std::addressof(entry);
+    return entry;
 }
 
 }  // namespace myredis

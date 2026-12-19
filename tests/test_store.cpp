@@ -393,6 +393,33 @@ TEST(StoreExpiry, LookingUpAnExpiredKeyFreesItsMemory) {
     EXPECT_EQ(s.size(), 2u);
 }
 
+// The expiry is a plain TimePoint, with kNever for "no expiry", not an
+// optional<TimePoint> (16 bytes with its flag and padding). With libc++ this
+// keeps each hash table slot at 64 bytes: key 24, value 24, expiry 8, hash 8.
+TEST(StoreExpiry, EntryIsTheValueAndTheExpiryWithNoPadding) {
+    static_assert(sizeof(Store::Entry) == sizeof(std::string) + sizeof(Store::TimePoint),
+                  "Store::Entry grew: check the type of expires_at");
+}
+
+// Reading the clock is a call through std::function plus a read of the system
+// clock, about 7 ns. When find() read it for every key, GET with 1M keys went
+// from 57 to 78 ns (NOTES.md). A key with no expiry must not need the clock.
+TEST(StoreExpiry, KeysWithoutExpiryDontReadTheClock) {
+    int reads = 0;
+    Store s([&reads] {
+        ++reads;
+        return Store::TimePoint{std::chrono::hours(1000)};
+    });
+    s.set("k", "v");
+    s.set("n", "41");
+    EXPECT_EQ(s.get("k"), "v");
+    EXPECT_TRUE(s.exists("k"));
+    EXPECT_EQ(ttl(s, "k"), "no expiry");
+    EXPECT_EQ(std::get<std::int64_t>(s.incr("n")), 42);
+    EXPECT_TRUE(s.del("k"));
+    EXPECT_EQ(reads, 0);
+}
+
 TEST(StoreExpiry, UsesTheRealClockByDefault) {
     Store s;
     s.set("k", "v");

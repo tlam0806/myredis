@@ -10,7 +10,7 @@ Store::TimePoint Store::real_now() {
 }
 
 void Store::set(std::string_view key, std::string_view value) {
-    *map.try_emplace(key).first = Entry{std::string(value), std::nullopt};
+    *map.try_emplace(key).first = Entry{std::string(value), kNever};
 }
 
 std::optional<std::string_view> Store::get(std::string_view key) {
@@ -32,7 +32,7 @@ bool Store::exists(std::string_view key) {
 
 std::variant<std::int64_t, Store::IncrError> Store::incr(std::string_view key) {
     find(key);
-    auto [entry, inserted] = map.try_emplace(key, std::to_string(0), std::nullopt);
+    auto [entry, inserted] = map.try_emplace(key, std::to_string(0), kNever);
     std::string& str = entry->value;
     const std::optional<std::int64_t> value = parse_int(str);
     if (!value) {
@@ -66,10 +66,10 @@ std::variant<std::chrono::milliseconds, Store::NoExpiry, Store::NoSuchKey> Store
     if (entry == nullptr) {
         return Store::NoSuchKey{};
     }
-    if (!entry->expires_at) {
+    if (entry->expires_at == kNever) {
         return Store::NoExpiry{};
     }
-    return *entry->expires_at - now_();
+    return entry->expires_at - now_();
 }
 
 Store::Entry* Store::find(std::string_view key) {
@@ -77,7 +77,7 @@ Store::Entry* Store::find(std::string_view key) {
     if (entry == nullptr) {
         return nullptr;
     }
-    if (entry->expires_at && *entry->expires_at <= now_()) {
+    if (entry->expires_at != kNever && entry->expires_at <= now_()) {
         map.erase(key);  // a second lookup: the table has no erase by position
         return nullptr;
     }

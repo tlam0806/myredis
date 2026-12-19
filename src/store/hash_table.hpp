@@ -9,6 +9,9 @@
 #include <cstdint>
 #include <bit>
 #include <cmath>
+#include <sys/mman.h> 
+#include <new>
+#include <algorithm>
 
 namespace myredis {
 
@@ -40,8 +43,8 @@ public:
     explicit HashTable(const Hash& hash) : 
         hash_(hash),
         capacity_(kInitialCapacity),
-        distances_(std::allocator<Distance>{}.allocate(kInitialCapacity)),
-        entries_(std::allocator<Entry>{}.allocate(kInitialCapacity))
+        distances_(allocate<Distance>(kInitialCapacity)),
+        entries_(allocate<Entry>(kInitialCapacity))
     {
         std::fill_n(distances_, capacity_, Distance{0});
     }
@@ -49,17 +52,16 @@ public:
     HashTable(const Hash& hash, std::size_t capacity) : 
         hash_(hash),
         capacity_(capacity),
-        distances_(std::allocator<Distance>{}.allocate(capacity)),
-        entries_(std::allocator<Entry>{}.allocate(capacity))
+        distances_(allocate<Distance>(capacity)),
+        entries_(allocate<Entry>(capacity))
     {
         std::fill_n(distances_, capacity_, Distance{0});
     }
 
-    ~HashTable() {
-        // TODO(phase 2): destroy every element, free the slots.
+    ~HashTable() noexcept {
         clear();
-        if (entries_) std::allocator<Entry>{}.deallocate(entries_, capacity_);
-        if (distances_) std::allocator<Distance>{}.deallocate(distances_, capacity_);
+        if (entries_) deallocate<Entry>(entries_, capacity_);
+        if (distances_) deallocate<Distance>(distances_, capacity_);
     }
 
 
@@ -177,6 +179,35 @@ private:
     constexpr static std::size_t kInitialCapacity = 8;
     constexpr static double kMaxLoadFactor = 0.75;
     using Distance = std::uint16_t; // 0 for empty, otherwise distance + 1
+
+    // Arrays of at least this many bytes come straight from the OS (mmap), so
+    // munmap gives them back as soon as the table regrows or is destroyed:
+    // macOS malloc would keep them. Below it, mmap would cost two system calls
+    // and a whole page (16 KiB on Apple M chips) per array, so small tables,
+    // which are the many and the ones that regrow most often, use malloc.
+    constexpr static std::size_t kMmapThreshold = std::size_t{1} << 20;  // 1 MiB
+
+    template<typename T>
+    static T* allocate(std::size_t n) {
+        std::size_t bytes = n * sizeof(T);
+        if (bytes >= kMmapThreshold) {
+            void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p == MAP_FAILED) throw std::bad_alloc();  // MAP_FAILED is (void*)-1, not nullptr
+            return static_cast<T*>(p);
+        } else {
+            return std::allocator<T>{}.allocate(n);
+        }
+    }
+
+    template<typename T>
+    static void deallocate(T* ptr, std::size_t n) {
+        std::size_t bytes = n * sizeof(T);
+        if (bytes >= kMmapThreshold) {
+            munmap(ptr, bytes);
+        } else {
+            std::allocator<T>{}.deallocate(ptr, n);
+        }
+    }
 
     static std::size_t mix(std::size_t h) noexcept {
         h ^= h >> 33;  h *= 0xff51afd7ed558ccdULL;

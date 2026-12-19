@@ -9,13 +9,14 @@
 //   ./build/release/myredis_bench_memory 100000
 //
 // Three numbers (macOS), in MiB like scripts/bench.py and vmmap:
-//  - in use:       bytes in malloc blocks that are still allocated. This is
-//                  what Store really needs.
-//  - not in use:   OS footprint minus in use. Mostly blocks that were freed
-//                  but that malloc keeps for later, e.g. the old tables freed
-//                  after each rehash. (malloc's own statistics leave those
-//                  out, so this row is computed.)
-//  - OS footprint: what the OS charges the process, close to RSS.
+//  - malloc in use:  bytes in malloc blocks that are still allocated: small
+//                    tables, and strings too long to fit inside std::string.
+//  - outside malloc: OS footprint minus malloc in use. The arrays of large
+//                    tables, which come straight from mmap, plus blocks that
+//                    were freed but that malloc keeps for later. (malloc's
+//                    statistics count neither, so this row is computed; use
+//                    vmmap --summary to tell the two apart.)
+//  - OS footprint:   what the OS charges the process, close to RSS.
 // On Linux only the RSS is printed.
 
 #include <cstddef>
@@ -94,8 +95,8 @@ int main(int argc, char** argv) {
     const double footprint = after.footprint - before.footprint;
     if (after.in_use >= 0) {
         const double in_use = after.in_use - before.in_use;
-        print_row("in use", in_use, keys);
-        print_row("not in use", footprint - in_use, keys);
+        print_row("malloc in use", in_use, keys);
+        print_row("outside malloc", footprint - in_use, keys);
         print_row("OS footprint", footprint, keys);
     } else {
         print_row("RSS", footprint, keys);

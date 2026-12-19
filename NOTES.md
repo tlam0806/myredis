@@ -183,6 +183,16 @@ vmmap --summary <pid>     # tách bộ nhớ đang dùng và bộ nhớ malloc g
 Ở mọi cỡ trên, bảng chạy ở load 0.5: số key là lũy thừa của 2 nên `reserve(n)` làm
 tròn capacity lên 2n.
 
+*`%` so với `&`* (ns/op): build `myredis_bench` hai lần, một bản với `hash % capacity_`,
+một bản với `hash & (capacity_ - 1)`, chạy xen kẽ 2 vòng, mỗi vòng median 5 lần.
+Mỗi ô là số của 2 vòng:
+
+| Số key | GET `%` | GET `&` | SET `%` | SET `&` |
+|---|---|---|---|---|
+| 1K | 14.4, 14.3 | **13.2, 13.2** | 15.9, 15.8 | **14.7, 14.6** |
+| 256K | 23.3, 20.9 | 19.9, 20.1 | 27.4, 23.4 | 22.2, 22.3 |
+| 1M | 37.9, 33.5 | 33.2, 35.5 | 40.7, 37.5 | 36.7, 37.6 |
+
 *Cả server* (`scripts/bench.py`, đã có `&`), thời gian CPU chạy code của server mỗi
 request (ns):
 
@@ -231,8 +241,11 @@ MALLOC_LARGE (empty)   137.2M   các bảng cũ đã free sau mỗi lần rehash
   vốn còn prefetch key nhờ `lookahead`.
 - Trong micro-benchmark (khi còn dùng `%`), lúc dữ liệu vừa cache (1K key) bảng mới
   lại chậm hơn `unordered_map` 15–20%: không có cache miss thì chỉ còn công việc của
-  CPU, mà bảng mới làm thêm `mix()` và phép `hash % capacity_` (một phép chia). Đã
-  đổi sang `&`, nhưng chưa đo lại micro-benchmark để biết khoảng cách còn bao nhiêu.
+  CPU, mà bảng mới làm thêm `mix()` và phép `hash % capacity_` (một phép chia).
+- Đổi `%` sang `&` nhanh hơn khoảng 8% ở 1K key, và không khác rõ ở 1M key: khi
+  dữ liệu vừa cache thì phép chia đáng kể, còn khi phải chờ bộ nhớ thì phép chia bị
+  che mất. Sau khi đổi, ở 1K key bảng mới chỉ còn chậm hơn `unordered_map` khoảng
+  3–5% (13.0–13.2 so với 12.6 ns); phần còn lại nhiều khả năng là `mix()`.
 - Không pipeline thì không đổi gì đáng kể: cả myredis lẫn Redis đều tăng 5–9% so với
   lần đo trước, tức là do máy, không phải do hash table. Phần lớn thời gian vẫn nằm
   trong kernel.
@@ -250,10 +263,17 @@ MALLOC_LARGE (empty)   137.2M   các bảng cũ đã free sau mỗi lần rehash
 hợp lý. Redis GET 1M key vẫn dao động 1.77M–2.04M giữa các vòng. Mức cải thiện của
 myredis ở 1M key (khoảng 42%) lớn hơn nhiều so với mức nhiễu 15–20%.
 
+Micro-benchmark ở 1M key cũng dao động mạnh giữa các lần chạy: cùng một code (`%`),
+GET đo được 46.2 ns ở lần chạy đầu nhưng 33.5–37.9 ns ở lần chạy A/B. Lần chạy đầu
+có `&` cho 32.2 ns, trông như `&` nhanh hơn 30%, nhưng chạy A/B xen kẽ cho thấy gần
+như không khác.
+
 **Bài học:**
 - Open addressing thắng rõ khi dữ liệu không vừa cache, nhưng có thể thua khi dữ liệu
   vừa cache nếu mỗi lần tra tốn thêm việc tính toán. Phải đo nhiều cỡ dữ liệu mới thấy
   được cả hai phía.
+- Muốn so hai phiên bản code thì build cả hai và chạy xen kẽ trong cùng một lần đo.
+  So số của hai lần chạy khác nhau có thể lệch tới 30% (như `%` và `&` ở 1M key).
 - RSS không chỉ là dữ liệu đang dùng: allocator giữ lại bộ nhớ đã free.
   `vmmap --summary` tách được hai phần đó.
 - Với capacity lũy thừa của 2, load thật dao động từ 37.5% đến 75% tùy số key. Đo với
@@ -264,6 +284,5 @@ myredis ở 1M key (khoảng 42%) lớn hơn nhiều so với mức nhiễu 15�
 - Giảm slot từ 72 xuống 64 byte (đúng một cache line): lưu thời điểm hết hạn bằng một
   `int64_t` với giá trị đặc biệt cho "không hết hạn", thay vì `optional` 16 byte.
 - Thử load tối đa cao hơn: khoảng 980K key vừa 2^20 slot nếu cho phép tới 0.95.
-- Chạy lại micro-benchmark với `&`, xem bảng mới còn chậm hơn ở 1K key không.
 - Trả bảng cũ cho hệ điều hành (`mmap`/`munmap` cho bảng lớn), hoặc rehash từng phần
   (incremental rehash, có trong lộ trình) để không cần giữ cả bảng cũ lẫn bảng mới.

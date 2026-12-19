@@ -13,6 +13,13 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#elif defined(__linux__)
+#include <fstream>
+#include <unistd.h>
+#endif
+
 #include "store/hash_table.hpp"
 
 using myredis::HashTable;
@@ -462,4 +469,91 @@ TEST(HashTable, CopiesAndMovesKeepTheHashFunction) {
         ASSERT_NE(b.find(k), nullptr) << "copy, key " << k;
         ASSERT_NE(c.find(k), nullptr) << "move, key " << k;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Large tables: their memory goes back to the OS when they are freed
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr std::size_t kMiB = 1024 * 1024;
+
+// Memory of the whole process as the OS counts it: phys_footprint on macOS
+// (what Activity Monitor shows), the resident set on Linux.
+std::size_t os_memory_bytes() {
+#if defined(__APPLE__)
+    task_vm_info_data_t info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count);
+    return static_cast<std::size_t>(info.phys_footprint);
+#elif defined(__linux__)
+    long total_pages = 0;
+    long resident_pages = 0;
+    std::ifstream("/proc/self/statm") >> total_pages >> resident_pages;
+    return static_cast<std::size_t>(resident_pages) * static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+#endif
+}
+
+}  // namespace
+
+// The same operations as the tests above, on a table large enough to use the
+// big-table allocation path: 600,000 elements of 16 bytes need 2^20 slots,
+// so 16 MiB of entries and 2 MiB of distances.
+TEST(HashTable, LargeTablesWorkLikeSmallOnes) {
+    constexpr int kKeys = 600'000;
+    Tracked::live = 0;
+    {
+        TrackedTable a;
+        for (int k = 0; k < kKeys; ++k) ASSERT_TRUE(a.try_emplace(Tracked(k), k).second) << k;
+        ASSERT_GE(a.capacity(), std::size_t{1} << 20);
+        EXPECT_EQ(Tracked::live, 2 * kKeys);
+
+        for (int k = 0; k < kKeys; k += 3) ASSERT_TRUE(a.erase(Tracked(k))) << k;
+        const int left = kKeys - (kKeys + 2) / 3;
+        EXPECT_EQ(a.size(), static_cast<std::size_t>(left));
+
+        TrackedTable b(a);  // a deep copy of a large table
+        EXPECT_EQ(Tracked::live, 2 * 2 * left);
+
+        TrackedTable c(std::move(b));  // takes b's arrays
+        EXPECT_EQ(b.size(), 0u);       // NOLINT(bugprone-use-after-move)
+        EXPECT_EQ(b.capacity(), 0u);
+
+        a.clear();
+        EXPECT_EQ(Tracked::live, 2 * left) << "only c's elements are left";
+
+        for (int k = 0; k < kKeys; ++k) {
+            const Tracked* v = c.find(Tracked(k));
+            if (k % 3 == 0) {
+                ASSERT_EQ(v, nullptr) << k;
+            } else {
+                ASSERT_NE(v, nullptr) << k;
+                ASSERT_EQ(v->v, k);
+            }
+        }
+    }
+    EXPECT_EQ(Tracked::live, 0) << "every object destroyed exactly once";
+}
+
+// When a large table grows or is destroyed, the memory of its arrays must go
+// back to the OS, not stay inside malloc. 1,000,000 keys of 16 bytes end in
+// 2^21 slots (36 MiB), after 18 regrowths that each free the previous arrays.
+//
+// macOS malloc keeps large freed blocks for later, and so does ASan (its
+// quarantine), so this fails until the big arrays come from mmap and go back
+// with munmap. glibc on Linux already returns large blocks, so there it can
+// pass before that change in a build without ASan.
+TEST(HashTable, GivesTheMemoryOfLargeTablesBackToTheOs) {
+    const std::size_t before = os_memory_bytes();
+    {
+        HashTable<int, int> t;
+        for (int k = 0; k < 1'000'000; ++k) t.try_emplace(k, k);
+        const std::size_t grown = os_memory_bytes();
+        ASSERT_GT(grown, before + 24 * kMiB) << "the test needs a table that really uses memory";
+    }
+    const std::size_t after = os_memory_bytes();
+    EXPECT_LT(after, before + 8 * kMiB)
+        << "the process still holds " << (after - before) / kMiB
+        << " MiB more than before the table existed: freed arrays stayed in malloc";
 }

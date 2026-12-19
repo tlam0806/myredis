@@ -307,4 +307,147 @@ the alternating A/B run shows almost no difference.
   allowed.
 - Give old tables back to the OS (`mmap`/`munmap` for large tables), or rehash a
   bit at a time (incremental rehash, on the roadmap) so the old and new tables
-  don't both have to be held at full size.
+  don't both have to be held at full size. (`mmap`/`munmap`: done, see the next
+  entry.)
+
+---
+
+## 2026-12-19: Phase 2, large tables come from `mmap` and go back with `munmap`
+
+**Problem:** with 1M keys, myredis used 281–292 MB of RSS, but the table itself
+is only about 148 MB. `vmmap` showed 137 MB of `MALLOC_LARGE (empty)`: the old
+tables freed after each rehash (74, 37, 18 MB, ...). `free` gives memory back to
+malloc, not to the OS, and macOS malloc keeps large freed blocks in case the same
+size is asked for again. A table that only grows never asks again. (glibc on
+Linux gives large blocks back to the OS by default, so this is mostly a macOS
+problem.)
+
+**Change:** `HashTable` gets its two arrays from `allocate<T>(n)` and frees them
+with `deallocate<T>(p, n)`:
+- Arrays of 1 MiB or more come from `mmap(MAP_PRIVATE | MAP_ANONYMOUS)` and are
+  freed with `munmap`, which gives the pages back to the OS at once. Memory from
+  `mmap` also starts zeroed.
+- Smaller arrays still use `std::allocator`.
+- When `mmap` fails it returns `MAP_FAILED`, which is `(void*)-1`, not `nullptr`.
+  It is checked and turned into `std::bad_alloc`, as `new` would do.
+- Both functions choose the branch from `n * sizeof(T)`, which is the same when
+  the array is allocated and when it is freed (`capacity_` both times), so every
+  array is freed the way it was allocated.
+
+Why 1 MiB: what `mmap`, writing once to every page, and `munmap` cost on this
+Mac (pages are 16 KiB):
+
+| Size | Pages | Total (µs) | Per page (µs) |
+|---|---|---|---|
+| 16 KiB | 1 | 3.8 | 3.83 |
+| 64 KiB | 4 | 7.9 | 1.96 |
+| 256 KiB | 16 | 14.3 | 0.89 |
+| 1 MiB | 64 | 35.6 | 0.56 |
+| 4 MiB | 256 | 148.7 | 0.58 |
+| 36 MiB | 2304 | 1310 | 0.57 |
+
+About 3 µs is a fixed cost (two system calls); the rest is one page fault per
+page. At 1 MiB the fixed cost is under 10% of the total, and rounding up to whole
+pages wastes at most 1.6%. A first draft used 512 bytes: 10,000 tables of 10 keys
+then took **157.1 MiB instead of 9.5 MiB**, because each table of 16 slots
+(896 bytes) took a whole 16 KiB page. One `Store` has a single table, so this
+doesn't show today, but Redis hashes and sets will be many small tables. Linux
+also limits a process to about 65,530 separate mappings by default
+(`vm.max_map_count`). For comparison, glibc's malloc switches to `mmap` at
+128 KiB by default.
+
+Two new tests:
+- `LargeTablesWorkLikeSmallOnes`: insert, erase, copy, move, clear and look up on
+  a table that takes the `mmap` path (600K elements, 16 MiB of slots), and every
+  object destroyed exactly once.
+- `GivesTheMemoryOfLargeTablesBackToTheOs`: 1M keys, then once the table is
+  destroyed the process's footprint must be back within 8 MiB of where it
+  started. Before the change it failed every time: the process still held 33 MiB
+  (Release) or 81 MiB (ASan, whose quarantine also keeps freed blocks). After the
+  change it passed 10 runs out of 10 in both builds.
+
+**Results:**
+
+Machine: Apple M4, 10 cores, macOS 26.5.1.
+
+```sh
+./build/release/myredis_bench_memory      # Store with 1M keys
+scripts/bench.py --rounds 3 --servers myredis --myredis <binary>   # old binary, then new
+vmmap --summary <pid>
+```
+
+Memory (old and new versions measured in the same session):
+
+| Metric | Before | After |
+|---|---|---|
+| `myredis_bench_memory`, OS footprint, 1M keys | 290.2 MiB | **150.2 MiB** |
+| Server RSS, 1M keys (`bench.py`) | 281.0 MB | **152.0 MB** |
+| Server RSS, 100K keys | 38.4 MB | **21.4 MB** |
+| 10,000 tables of 10 keys | 9.5 MiB | 9.5 MiB |
+
+`vmmap` with 1M keys now shows `VM_ALLOCATE 148.0M`, the table's two arrays from
+`mmap`, and no `MALLOC_LARGE` at all. malloc's statistics don't count `mmap`
+memory, so `myredis_bench_memory` now names its rows "malloc in use" and
+"outside malloc".
+
+Whole server, pipeline 100, 50 clients, 3 rounds per binary, old binary first:
+
+| Keys | Command | Before (req/s) | After (req/s) | Before (CPU ns/req) | After (CPU ns/req) |
+|---|---|---|---|---|---|
+| 100K | SET | 2.92M | 2.89M | 161 | 161 |
+| 100K | GET | 3.03M | 2.97M | 146 | 150 |
+| 1M | SET | 2.47M | 2.42M | 230 | 235 |
+| 1M | GET | 2.53M | 2.47M | 219 | 224 |
+
+A run of the new binary just before these gave 2.57M GET and 219 ns at 1M keys,
+so these differences are within run-to-run noise (about 4%). Once the table has
+grown, GET and SET don't allocate at all.
+
+Loading 1M keys like `key:000000000042` into a
+`HashTable<std::string, std::string>` (18 regrowths), in ms:
+
+| | Before | After |
+|---|---|---|
+| First load in a new process (median of 5) | 167.0 | 168.1 |
+| Load repeated in the same process (median of 7, two runs) | 155.6, 156.3 | 171.6, 171.5 |
+
+**Observations**
+- Memory with 1M keys is about halved. The 150 MiB left is the table itself
+  (about 155 bytes per key). Phase 1 used 100.6 MB and Redis 73.1 MB: the slot
+  size and the load factor are what remain (next steps).
+- In a new process both versions take fresh pages from the OS and pay a page
+  fault on each, so the first load costs the same. A repeated load is 10% slower:
+  the old version reuses blocks malloc kept, which are already in RAM, while
+  every page from `mmap` faults the first time it is written. Faults on the
+  roughly 230 MiB of fresh pages explain about 8 ms of the 16 ms; the rest wasn't
+  investigated. This only matters if large tables are made and destroyed over
+  and over.
+- Arrays under 1 MiB still go through malloc, which keeps them after they are
+  freed: `MALLOC_SMALL (empty)` is 1.9 MB with 1M keys.
+- During a rehash both tables are still alive: at 1M keys, about 74 MiB (old)
+  plus 148 MiB (new) at the peak.
+
+**Lessons:**
+- `free` gives memory back to the allocator, not necessarily to the OS. To decide
+  when memory goes back, ask the OS directly with `mmap`/`munmap`, which is what
+  malloc itself does for large blocks.
+- `mmap` has a fixed cost and works in whole pages, so it only suits large
+  blocks. Choosing the threshold took data: the cost per page, and a workload
+  with many small tables, which one `Store` doesn't have.
+- Memory must be freed the way it was allocated. While writing this, one
+  constructor still used `std::allocator` while the destructor called `munmap`.
+  ASan didn't report it where it happened: the program crashed later inside an
+  unrelated `new`, most likely because `munmap` had removed part of ASan's own
+  heap.
+- A memory test must run in a new process. With `--gtest_repeat`, memory held by
+  one run is already counted in "before" for the next, and the test falsely
+  passed once in 10 on the old code.
+- A new allocation path needs the measurement tools to follow: malloc's
+  statistics showed 0 bytes in use, because they don't see `mmap` memory.
+
+**Next steps:**
+- Shrink the slot from 72 to 64 bytes: store the expiry time as one `int64_t`
+  with a special value for "no expiry", instead of a 16-byte `optional`.
+- Try a higher maximum load (up to about 0.95).
+- Incremental rehash (on the roadmap), so the old and new tables don't both have
+  to be held at full size.

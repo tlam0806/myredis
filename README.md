@@ -1,19 +1,20 @@
 # myredis
 
-Tự viết lại Redis bằng C++20 để học C++ low-level, networking và concurrency.
-Mục tiêu cuối: server **shared-nothing multi-thread** (mỗi core một shard,
-giao tiếp qua queue lock-free tự viết), có số liệu so sánh với Redis thật.
+A rewrite of Redis in C++20, to learn low-level C++, networking and concurrency.
+End goal: a **shared-nothing multi-threaded** server (one shard per core,
+talking through a hand-written lock-free queue), with numbers compared against
+real Redis.
 
-## Cài đặt (macOS)
+## Setup (macOS)
 
 ```sh
 xcode-select --install          # Apple clang
-brew install cmake redis        # redis để so sánh và có redis-cli / redis-benchmark
+brew install cmake redis        # redis for comparison, plus redis-cli / redis-benchmark
 ```
 
-GoogleTest và Google Benchmark được CMake tự tải ở lần configure đầu tiên.
+CMake downloads GoogleTest and Google Benchmark on the first configure.
 
-## Build và chạy
+## Build and run
 
 ```sh
 cmake --preset debug   && cmake --build --preset debug   && ctest --preset debug
@@ -21,76 +22,76 @@ cmake --preset asan    && cmake --build --preset asan    && ctest --preset asan 
 cmake --preset tsan    && cmake --build --preset tsan    && ctest --preset tsan   # ThreadSanitizer
 cmake --preset release && cmake --build --preset release                          # benchmark/profiling
 
-./build/release/myredis              # lắng nghe 127.0.0.1:6380
-redis-cli -p 6380 ping               # hiện trả "ERR not implemented yet" cho tới khi xong giai đoạn 1
+./build/release/myredis              # listens on 127.0.0.1:6380
+redis-cli -p 6380 ping               # replies "ERR not implemented yet" until phase 1 is done
 ./build/release/myredis_bench        # micro-benchmark (baseline std::unordered_map)
-./build/release/myredis_bench_memory # bộ nhớ của Store với 1M key (vài giây)
-scripts/bench_vs_redis.sh            # so với Redis thật (sau khi có GET/SET)
-scripts/bench.py                     # đo kỹ: tự bật server, 5 vòng xen kẽ, CPU mỗi request (~8 phút)
+./build/release/myredis_bench_memory # memory used by Store with 1M keys (a few seconds)
+scripts/bench_vs_redis.sh            # compare with real Redis (once GET/SET exist)
+scripts/bench.py                     # thorough: starts the servers, 5 alternating rounds, CPU per request (~8 min)
 ```
 
-Port mặc định là 6380 để chạy song song với Redis thật ở 6379.
+The default port is 6380, so it can run next to real Redis on 6379.
 
-## Cấu trúc
+## Layout
 
 ```
 src/
-  main.cpp                 entry point, --port, xử lý SIGINT/SIGTERM
-  net/poller.hpp           interface event loop
-  net/poller_kqueue.cpp    backend macOS
-  net/poller_epoll.cpp     backend Linux
+  main.cpp                 entry point, --port, handles SIGINT/SIGTERM
+  net/poller.hpp           event loop interface
+  net/poller_kqueue.cpp    macOS backend
+  net/poller_epoll.cpp     Linux backend
   net/socket.{hpp,cpp}     listen / non-blocking / TCP_NODELAY
-  server/server.{hpp,cpp}  event loop: accept, đọc, ghi, quản lý connection
-  server/handler.{hpp,cpp} ← giai đoạn 1 bắt đầu ở đây: RESP parser + command
-tests/                     GoogleTest (poller, smoke test end-to-end qua TCP)
+  server/server.{hpp,cpp}  event loop: accept, read, write, connection management
+  server/handler.{hpp,cpp} ← phase 1 starts here: RESP parser + commands
+tests/                     GoogleTest (poller, end-to-end smoke test over TCP)
 bench/                     Google Benchmark
-scripts/bench_vs_redis.sh  so với Redis thật bằng redis-benchmark
-NOTES.md                   nhật ký thiết kế + số liệu
+scripts/bench_vs_redis.sh  compare with real Redis using redis-benchmark
+NOTES.md                   design log + numbers
 ```
 
-Backend của `Poller` được chọn lúc compile (mỗi OS một file .cpp), không dùng
-virtual, nên không có chi phí dispatch trên hot path.
+The `Poller` backend is picked at compile time (one .cpp file per OS), with no
+virtual functions, so there is no dispatch cost on the hot path.
 
-## Lộ trình
+## Roadmap
 
-### Giai đoạn 0: khung project ✅
+### Phase 0: project skeleton ✅
 - [x] CMake + presets (debug / release / asan / tsan)
-- [x] `Poller` với backend kqueue và epoll
-- [x] Event loop single-thread, server stub trả lỗi cho mọi request
-- [x] Test và benchmark chạy được
+- [x] `Poller` with kqueue and epoll backends
+- [x] Single-threaded event loop, stub server that answers every request with an error
+- [x] Tests and benchmark run
 
-### Giai đoạn 1: core single-thread (2–3 tuần)
-- [ ] RESP parser **incremental**: xử lý request bị cắt giữa chừng và nhiều request trong một lần đọc (pipelining)
-- [ ] Lệnh: `PING`, `ECHO`, `GET`, `SET` (`EX`/`PX`), `DEL`, `EXISTS`, `EXPIRE`, `TTL`, `INCR`
-- [ ] Lưu trữ bằng `std::unordered_map` (cố ý, để làm baseline)
-- [ ] Unit test cho parser (gồm cả input bị cắt ở mọi vị trí)
-- **Xong khi:** `redis-cli` và `redis-benchmark` chạy được, có bảng số liệu đầu tiên so với Redis
+### Phase 1: single-threaded core (2–3 weeks)
+- [ ] **Incremental** RESP parser: handles requests cut in the middle and several requests in one read (pipelining)
+- [ ] Commands: `PING`, `ECHO`, `GET`, `SET` (`EX`/`PX`), `DEL`, `EXISTS`, `EXPIRE`, `TTL`, `INCR`
+- [ ] Storage in `std::unordered_map` (on purpose, as a baseline)
+- [ ] Parser unit tests (including input cut at every position)
+- **Done when:** `redis-cli` and `redis-benchmark` work, and there is a first table of numbers against Redis
 
-### Giai đoạn 2: tối ưu single-thread (2–3 tuần)
-- [ ] Hash table tự viết, open addressing (Swiss table hoặc Robin Hood), incremental rehash
-- [ ] Small string optimization cho key/value ngắn, arena allocator
-- [ ] Expiry: lazy + quét định kỳ có giới hạn thời gian
-- [ ] Connection lưu trong mảng theo fd thay vì `unordered_map`
-- [ ] Profile bằng Instruments (macOS) / `perf` (Linux)
-- **Xong khi:** throughput single-core ngang hoặc hơn Redis, mỗi tối ưu có số liệu trước/sau trong NOTES.md
+### Phase 2: single-threaded optimization (2–3 weeks)
+- [ ] Hand-written hash table, open addressing (Swiss table or Robin Hood), incremental rehash
+- [ ] Small string optimization for short keys/values, arena allocator
+- [ ] Expiry: lazy + periodic sweep with a time limit
+- [ ] Connections stored in an array indexed by fd instead of `unordered_map`
+- [ ] Profiling with Instruments (macOS) / `perf` (Linux)
+- **Done when:** single-core throughput matches or beats Redis, and every optimization has before/after numbers in NOTES.md
 
-### Giai đoạn 3: shared-nothing multi-thread (3–4 tuần)
-- [ ] N thread, mỗi thread một event loop + một shard
-- [ ] `SO_REUSEPORT`, mỗi thread tự accept
-- [ ] Queue SPSC lock-free tự viết, lưới N×N giữa các thread để chuyển request cross-shard
-- [ ] Đo throughput và p99/p999 ở 1, 2, 4, 8 thread
-- **Xong khi:** có biểu đồ scaling so với Redis và giải thích được chỗ nào không scale tuyến tính
+### Phase 3: shared-nothing multi-threading (3–4 weeks)
+- [ ] N threads, each with its own event loop + shard
+- [ ] `SO_REUSEPORT`, each thread accepts on its own
+- [ ] Hand-written lock-free SPSC queue, an N×N mesh between threads to forward cross-shard requests
+- [ ] Measure throughput and p99/p999 at 1, 2, 4, 8 threads
+- **Done when:** there is a scaling chart against Redis, with an explanation of where it doesn't scale linearly
 
-### Giai đoạn 4: tùy chọn
+### Phase 4: optional
 - [ ] Sorted set (skiplist), hash, list
-- [ ] Persistence bằng AOF
-- [ ] Replication bằng Raft
+- [ ] Persistence with AOF
+- [ ] Replication with Raft
 
-### Ngoài scope
+### Out of scope
 Cluster protocol, Lua, pub/sub, `MULTI`/transactions, ACL.
 
-## Lưu ý khi chạy trên Mac (chip M)
-- Không pin thread vào core được, và có cả P-core lẫn E-core, nên số liệu scaling ở giai đoạn 3 sẽ nhiễu.
-- Cache line thường là 128 byte: dùng `std::hardware_destructive_interference_size`, đừng hard-code 64.
-- **TSan hiện crash lúc khởi động trên macOS 26.5 + Apple clang 17** (lỗi nằm trong runtime TSan, trước khi `main` chạy, không phải lỗi trong code). Trên Mac chỉ dùng preset `asan`; chạy TSan trong máy Linux (OrbStack/Lima) cho tới khi Apple sửa.
-- ARM có memory model yếu hơn x86, nên lỗi memory ordering dễ lộ ra hơn. Đó là điểm có lợi khi viết code lock-free.
+## Notes for running on a Mac (M chips)
+- Threads can't be pinned to cores, and there are both P-cores and E-cores, so phase 3 scaling numbers will be noisy.
+- The cache line is usually 128 bytes: use `std::hardware_destructive_interference_size`, don't hard-code 64.
+- **TSan currently crashes at startup on macOS 26.5 + Apple clang 17** (the bug is in the TSan runtime, before `main` runs, not in this code). On a Mac use only the `asan` preset; run TSan in a Linux VM (OrbStack/Lima) until Apple fixes it.
+- ARM has a weaker memory model than x86, so memory-ordering bugs show up more easily. That's an advantage when writing lock-free code.

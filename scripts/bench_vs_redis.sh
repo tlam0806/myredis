@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# So sánh myredis (port 6380) với Redis thật (port 6379) bằng redis-benchmark.
+# Compare myredis (port 6380) with real Redis (port 6379) using redis-benchmark.
 #
-# Chuẩn bị:  redis-server &            (Redis thật, port 6379)
-#            ./build/release/myredis &  (myredis, port 6380)
-# Chạy:      scripts/bench_vs_redis.sh [số request] [pipeline]
+# Setup:  redis-server &            (real Redis, port 6379)
+#         ./build/release/myredis &  (myredis, port 6380)
+# Run:    scripts/bench_vs_redis.sh [requests] [pipeline]
 #
-# Lưu ý: chỉ có ý nghĩa sau khi GET/SET đã được implement (giai đoạn 1).
+# Note: only meaningful once GET/SET are implemented (phase 1).
 set -euo pipefail
 
 N=${1:-1000000}

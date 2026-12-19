@@ -1,37 +1,39 @@
-# Nhật ký thiết kế
+# Design log
 
-Mỗi quyết định thiết kế hoặc tối ưu ghi một mục theo mẫu dưới. Đây là tài liệu
-để ôn trước phỏng vấn, nên luôn kèm số liệu và lý do.
+Record every design or optimization decision as one entry, using the template
+below. This is the document to review before interviews, so always include
+numbers and reasons.
 
-Ghi rõ máy đo (CPU, số core, OS) và lệnh benchmark để có thể chạy lại.
+State the machine (CPU, core count, OS) and the benchmark command, so the
+measurement can be rerun.
 
 ---
 
-## YYYY-MM-DD: <tên thay đổi>
+## YYYY-MM-DD: <name of the change>
 
-**Vấn đề:** cái gì chậm / sai, phát hiện bằng cách nào (profile, benchmark, test)?
+**Problem:** what is slow / wrong, and how was it found (profile, benchmark, test)?
 
-**Thay đổi:** làm gì, vì sao chọn cách này thay vì phương án khác.
+**Change:** what was done, and why this approach instead of the alternatives.
 
-**Kết quả:**
+**Results:**
 
-| Chỉ số | Trước | Sau |
+| Metric | Before | After |
 |---|---|---|
 | throughput (ops/s) | | |
 | p99 latency | | |
-| cache miss / op | | |
+| cache misses / op | | |
 
-**Bài học:**
+**Lessons:**
 
 ---
 
-## Baseline: std::unordered_map (đo lại trên Mac, 2026-12-18)
+## Baseline: std::unordered_map (remeasured on the Mac, 2026-12-18)
 
-Máy: Apple M4, 10 core, macOS 26.5.1. Lệnh:
+Machine: Apple M4, 10 cores, macOS 26.5.1. Command:
 `./build/release/myredis_bench --benchmark_repetitions=5 --benchmark_report_aggregates_only=true`
-(median của 5 lần; key dạng `key:123`, value 5 byte, truy cập ngẫu nhiên).
+(median of 5 runs; keys like `key:123`, 5-byte values, random access).
 
-| Số key | GET hit (ns/op) | SET overwrite (ns/op) |
+| Keys | GET hit (ns/op) | SET overwrite (ns/op) |
 |---|---|---|
 | 1K | 12.1 | 13.5 |
 | 4K | 15.8 | 16.8 |
@@ -39,36 +41,37 @@ Máy: Apple M4, 10 core, macOS 26.5.1. Lệnh:
 | 256K | 30.9 | 31.1 |
 | 1M | 64.9 | 70.2 |
 
-Nhận xét:
-- ns/op tăng khoảng 5 lần khi dữ liệu không còn nằm vừa cache (GET 12 → 65 ns).
-  Đây là thứ hash table tự viết ở giai đoạn 2 phải cải thiện.
-- Ở 256K key, kết quả dao động mạnh giữa các lần đo (17–37%), nên chỉ xem số ở
-  cỡ đó là ước lượng.
-- Trong server, GET với 1M key tốn khoảng 393 ns CPU mỗi request, mà ở đây tra
-  map chỉ 65 ns. Phần còn lại là parse, ghi reply, `malloc`. Ngoài ra, ở đây các
-  lần tra độc lập nhau nên CPU có thể chờ nhiều cache miss cùng lúc; trong server,
-  giữa hai lần tra có nhiều việc khác nên khó làm vậy. Vì thế micro-benchmark
-  nhiều khả năng đánh giá thấp giá của cache miss trong server thật.
+Observations:
+- ns/op grows about 5× once the data no longer fits in cache (GET 12 → 65 ns).
+  This is what the phase 2 hash table has to improve.
+- At 256K keys, results vary a lot between runs (17–37%), so treat numbers at
+  that size as estimates.
+- In the server, GET with 1M keys costs about 393 ns of CPU per request, while
+  the map lookup here is only 65 ns. The rest is parsing, writing the reply and
+  `malloc`. Also, the lookups here are independent, so the CPU can wait on
+  several cache misses at once; in the server there is other work between two
+  lookups, which makes that harder. So the micro-benchmark probably
+  underestimates the cost of a cache miss in the real server.
 
 ---
 
-## 2026-12-16: Giai đoạn 1 so với Redis thật
+## 2026-12-16: Phase 1 vs real Redis
 
-Máy: Apple M4, 10 core, 16 GB, macOS 26.5.1. Redis 8.12.2, tắt persistence,
-1 I/O thread. myredis build bằng preset `release`. 50 client, value 3 byte.
+Machine: Apple M4, 10 cores, 16 GB, macOS 26.5.1. Redis 8.12.2, persistence off,
+1 I/O thread. myredis built with the `release` preset. 50 clients, 3-byte values.
 
 ```sh
 redis-server --port 16379 --save "" --appendonly no
 ./build/release/myredis --port 16380
-redis-benchmark -p <port> -t set,get -P <pipeline> -r <số key> -n <số request> -c 50
+redis-benchmark -p <port> -t set,get -P <pipeline> -r <keys> -n <requests> -c 50
 ```
 
-Mỗi ô là median của 5 vòng, hai server chạy xen kẽ nhau. Nạp sẵn key trước khi đo.
-Chạy lại toàn bộ bằng `scripts/bench.py`.
+Each cell is the median of 5 rounds, with the two servers run alternately. Keys
+are loaded before measuring. Rerun everything with `scripts/bench.py`.
 
-**Throughput (request/s)**
+**Throughput (requests/s)**
 
-| Pipeline | Số key | Lệnh | myredis | Redis |
+| Pipeline | Keys | Command | myredis | Redis |
 |---|---|---|---|---|
 | 1 | 100K | SET | 38.4K | 39.2K |
 | 1 | 100K | GET | 38.4K | 38.7K |
@@ -79,9 +82,9 @@ Chạy lại toàn bộ bằng `scripts/bench.py`.
 | 100 | 1M | SET | 1.73M | 1.57M |
 | 100 | 1M | GET | 1.76M | **1.85M** |
 
-**Thời gian CPU của server cho mỗi request (ns): code của server / kernel**
+**Server CPU time per request (ns): server code / kernel**
 
-| Pipeline | Số key | Lệnh | myredis | Redis |
+| Pipeline | Keys | Command | myredis | Redis |
 |---|---|---|---|---|
 | 1 | 100K | GET | 1160 / 19600 | 1760 / 19360 |
 | 16 | 100K | GET | 250 / 1220 | 393 / 1203 |
@@ -92,7 +95,7 @@ Chạy lại toàn bộ bằng `scripts/bench.py`.
 
 **p99 (ms)**
 
-| Pipeline | Số key | Lệnh | myredis | Redis |
+| Pipeline | Keys | Command | myredis | Redis |
 |---|---|---|---|---|
 | 1 | 100K | GET | 1.77 | 1.75 |
 | 16 | 100K | GET | 1.50 | 1.43 |
@@ -100,79 +103,90 @@ Chạy lại toàn bộ bằng `scripts/bench.py`.
 | 100 | 1M | SET | 5.62 | 3.81 |
 | 100 | 1M | GET | 5.54 | 3.28 |
 
-**Bộ nhớ (RSS) với 1M key:** myredis 100.6 MB, Redis 72.9 MB, tức khoảng 104 và
-69 byte mỗi key. Riêng một node của `unordered_map` đã là 80 byte (con trỏ +
-hash 16, key 24, value 24, thời điểm hết hạn 16), chưa tính mảng bucket.
+**Memory (RSS) with 1M keys:** myredis 100.6 MB, Redis 72.9 MB, i.e. about 104
+and 69 bytes per key. One `unordered_map` node alone is 80 bytes (pointer +
+hash 16, key 24, value 24, expiry time 16), not counting the bucket array.
 
-**Nhận xét**
+**Observations**
 
-- Không pipeline thì hai bên bằng nhau, vì khoảng 94% CPU của myredis nằm trong
-  kernel (`read`, `write`, `kevent`). Tối ưu hash table không giúp gì ở đây.
-- Pipeline 100 và 100K key: myredis nhanh hơn 53% (SET) và 29% (GET). Không có
-  nghĩa là thiết kế tốt hơn: Redis làm nhiều việc hơn cho mỗi lệnh.
-- Từ 100K lên 1M key, code của myredis chậm đi hơn 2 lần (GET 172 → 393 ns), còn
-  Redis chỉ chậm thêm khoảng 50 ns. Lệnh y hệt nhau, chỉ có dữ liệu lớn hơn, nên
-  nguyên nhân hợp lý nhất là cache miss (chưa đo trực tiếp bằng counter).
-- Redis chịu 1M key tốt hơn một phần nhờ `lookahead 16`: parse trước nhiều lệnh
-  rồi prefetch key. Đặt `lookahead 1` thì Redis giảm khoảng 16%:
+- Without pipelining both are equal, because about 94% of myredis's CPU time is
+  in the kernel (`read`, `write`, `kevent`). Optimizing the hash table doesn't
+  help there.
+- Pipeline 100 and 100K keys: myredis is 53% faster (SET) and 29% faster (GET).
+  That doesn't mean the design is better: Redis does more work per command.
+- From 100K to 1M keys, myredis's code gets more than 2× slower (GET 172 → 393
+  ns), while Redis only gets about 50 ns slower. The commands are identical, only
+  the data is bigger, so the most likely cause is cache misses (not measured
+  directly with counters yet).
+- Redis handles 1M keys better partly thanks to `lookahead 16`: it parses several
+  commands ahead and prefetches their keys. With `lookahead 1`, Redis drops by
+  about 16%:
 
-  | 1M key, pipeline 100 (median 3 vòng) | SET | GET |
+  | 1M keys, pipeline 100 (median of 3 rounds) | SET | GET |
   |---|---|---|
-  | Redis, lookahead 16 (mặc định) | 1.69M | 2.17M |
+  | Redis, lookahead 16 (default) | 1.69M | 2.17M |
   | Redis, lookahead 1 | 1.41M | 1.80M |
   | myredis | 1.69M | 1.75M |
 
-- p99 của myredis kém hơn khi pipeline 100. Chưa tìm nguyên nhân.
+- myredis's p99 is worse at pipeline 100. Cause not found yet.
 
-**Độ tin cậy:** máy có tiến trình khác chạy nền trong lúc đo, và Redis GET với 1M
-key chênh khoảng 17% giữa hai lần đo. Đừng kết luận từ chênh lệch dưới 15–20%.
+**Reliability:** other processes were running on the machine during the
+measurement, and Redis GET with 1M keys differed by about 17% between two runs.
+Don't draw conclusions from differences below 15–20%.
 
-**Bài học:** profiler dạng sampling có thể chỉ sai chỗ. Hai lần profile cùng một
-tải SET 1M key, khoảng 35–40% mẫu lúc rơi vào `parse_command`, lúc rơi vào lệnh
-đọc đồng hồ bên trong `free`. Nhiều khả năng CPU đang chờ bộ nhớ, và thời gian chờ
-bị tính cho đoạn code chạy ngay sau đó. So sánh hai cỡ dữ liệu đáng tin hơn.
+**Lesson:** a sampling profiler can point at the wrong place. In two profiles of
+the same SET load with 1M keys, about 35–40% of samples landed in
+`parse_command` one time, and in a clock read inside `free` the other time. Most
+likely the CPU is waiting for memory, and the wait gets charged to the code that
+runs right after it. Comparing two data sizes is more reliable.
 
-**Giai đoạn 2 cần cải thiện:** GET với 1M key (393 ns) và bộ nhớ mỗi key (104 byte).
+**To improve in phase 2:** GET with 1M keys (393 ns) and memory per key (104 bytes).
 
 ---
 
-## 2026-12-19: Giai đoạn 2, hash table Robin Hood thay `std::unordered_map` trong Store
+## 2026-12-19: Phase 2, a Robin Hood hash table replaces `std::unordered_map` in Store
 
-**Vấn đề:** ở giai đoạn 1, GET với 1M key tốn 393 ns CPU mỗi request, so với 172 ns
-ở 100K key: chậm hơn 2 lần chỉ vì dữ liệu lớn hơn, nhiều khả năng do cache miss.
-`unordered_map` cấp một node riêng cho mỗi phần tử, nên mỗi lần tra phải đi qua
-mảng bucket rồi tới một node nằm ở chỗ bất kỳ trong heap. Ngoài ra `Store` phải tạo
-`std::string(key)` cho mỗi lần tra, vì `unordered_map::find` không nhận `string_view`
-(trừ khi dùng hash "transparent", và kể cả khi đó `erase`, `try_emplace` vẫn không nhận).
+**Problem:** in phase 1, GET with 1M keys cost 393 ns of CPU per request,
+against 172 ns with 100K keys: twice as slow only because the data is bigger,
+most likely because of cache misses. `unordered_map` allocates a separate node
+for each element, so every lookup goes through the bucket array and then to a
+node somewhere in the heap. Also, `Store` had to build a `std::string(key)` for
+every lookup, because `unordered_map::find` doesn't accept a `string_view`
+(unless the hash is "transparent", and even then `erase` and `try_emplace`
+still don't accept one).
 
-**Thay đổi:** `src/store/hash_table.hpp`, rồi đổi `Store` sang dùng nó.
-- Open addressing, Robin Hood, xóa bằng backward shift: không có tombstone, nên bảng
-  không chậm dần sau nhiều lần xóa.
-- Một mảng slot chứa key, value và hash (so sánh hash trước key; dùng lại hash khi
-  rehash, không phải tính lại). Một mảng `uint16_t` riêng chứa khoảng cách tới ô nhà.
-- Hash được trộn (`mix`) trước khi dùng, vì `std::hash<int>` trả về chính số đó.
-  Capacity là lũy thừa của 2, load tối đa 0.75. Ô nhà là `hash & (capacity - 1)`
-  thay vì `hash % capacity`: cùng kết quả, nhưng không cần phép chia.
-- Tra bằng bất kỳ kiểu nào mà Hash nhận. `Store` dùng `std::hash<std::string_view>`,
-  nên mọi lệnh tra thẳng bằng `string_view` của request, không copy key.
-- Khác biệt cần nhớ: phần tử bị di chuyển khi thêm hoặc xóa key khác, nên con trỏ
-  hay `string_view` trỏ vào bảng chỉ dùng được tới lần sửa bảng tiếp theo
-  (`unordered_map` thì không bao giờ di chuyển node).
+**Change:** `src/store/hash_table.hpp`, then switched `Store` over to it.
+- Open addressing, Robin Hood, erase by backward shift: no tombstones, so the
+  table doesn't slow down after many erases.
+- One slot array holds key, value and hash (the hash is compared before the
+  key, and reused on rehash instead of being recomputed). A separate `uint16_t`
+  array holds each element's distance from its home slot.
+- The hash is mixed (`mix`) before use, because `std::hash<int>` returns the
+  number itself. Capacity is a power of 2, max load 0.75. The home slot is
+  `hash & (capacity - 1)` instead of `hash % capacity`: same result, but no
+  division.
+- Lookups take any type the Hash accepts. `Store` uses
+  `std::hash<std::string_view>`, so every command looks keys up directly with the
+  request's `string_view`, without copying the key.
+- A difference to remember: elements move when other keys are inserted or
+  erased, so a pointer or `string_view` into the table is only valid until the
+  next change to the table (`unordered_map` never moves its nodes).
 
-**Kết quả:**
+**Results:**
 
-Máy: Apple M4, 10 core, macOS 26.5.1. Redis 8.12.2, tắt persistence.
+Machine: Apple M4, 10 cores, macOS 26.5.1. Redis 8.12.2, persistence off.
 
 ```sh
 ./build/release/myredis_bench --benchmark_repetitions=5 --benchmark_report_aggregates_only=true
-scripts/bench.py          # 5 vòng xen kẽ với Redis, 50 client, value 3 byte
-vmmap --summary <pid>     # tách bộ nhớ đang dùng và bộ nhớ malloc giữ lại
+scripts/bench.py          # 5 rounds alternating with Redis, 50 clients, 3-byte values
+vmmap --summary <pid>     # separates memory in use from memory malloc keeps
 ```
 
-*Chỉ hash table* (`myredis_bench`, ns/op, median 5 lần, đo cùng lúc với `unordered_map`).
-Đo khi bảng còn dùng `hash % capacity`, trước khi đổi sang `&`:
+*Hash table only* (`myredis_bench`, ns/op, median of 5 runs, measured in the same
+session as `unordered_map`). Measured while the table still used
+`hash % capacity`, before the switch to `&`:
 
-| Số key | GET `unordered_map` | GET HashTable | SET `unordered_map` | SET HashTable |
+| Keys | GET `unordered_map` | GET HashTable | SET `unordered_map` | SET HashTable |
 |---|---|---|---|---|
 | 1K | 12.3 | 14.1 | 13.2 | 16.0 |
 | 4K | 15.6 | 14.7 | 16.8 | 17.1 |
@@ -180,23 +194,23 @@ vmmap --summary <pid>     # tách bộ nhớ đang dùng và bộ nhớ malloc g
 | 256K | 23.3 | 24.1 | 25.3 | 23.3 |
 | 1M | 55.2 | **46.2** | 57.0 | **38.4** |
 
-Ở mọi cỡ trên, bảng chạy ở load 0.5: số key là lũy thừa của 2 nên `reserve(n)` làm
-tròn capacity lên 2n.
+At every size above, the table runs at load 0.5: the key counts are powers of 2,
+so `reserve(n)` rounds the capacity up to 2n.
 
-*`%` so với `&`* (ns/op): build `myredis_bench` hai lần, một bản với `hash % capacity_`,
-một bản với `hash & (capacity_ - 1)`, chạy xen kẽ 2 vòng, mỗi vòng median 5 lần.
-Mỗi ô là số của 2 vòng:
+*`%` vs `&`* (ns/op): `myredis_bench` built twice, once with `hash % capacity_`
+and once with `hash & (capacity_ - 1)`, run alternately for 2 rounds, median of
+5 runs per round. Each cell shows the numbers from both rounds:
 
-| Số key | GET `%` | GET `&` | SET `%` | SET `&` |
+| Keys | GET `%` | GET `&` | SET `%` | SET `&` |
 |---|---|---|---|---|
 | 1K | 14.4, 14.3 | **13.2, 13.2** | 15.9, 15.8 | **14.7, 14.6** |
 | 256K | 23.3, 20.9 | 19.9, 20.1 | 27.4, 23.4 | 22.2, 22.3 |
 | 1M | 37.9, 33.5 | 33.2, 35.5 | 40.7, 37.5 | 36.7, 37.6 |
 
-*Cả server* (`scripts/bench.py`, đã có `&`), thời gian CPU chạy code của server mỗi
+*Whole server* (`scripts/bench.py`, with `&`), CPU time running server code per
 request (ns):
 
-| Số key | Pipeline | Lệnh | Giai đoạn 1 | Giai đoạn 2 | Redis |
+| Keys | Pipeline | Command | Phase 1 | Phase 2 | Redis |
 |---|---|---|---|---|---|
 | 100K | 1 | GET | 1160 | 960 | 1600 |
 | 100K | 16 | GET | 250 | 213 | 380 |
@@ -205,9 +219,9 @@ request (ns):
 | 1M | 100 | SET | 400 | **235** | 454 |
 | 1M | 100 | GET | 393 | **223** | 321 |
 
-Throughput (request/s):
+Throughput (requests/s):
 
-| Số key | Pipeline | Lệnh | Giai đoạn 1 | Giai đoạn 2 | Redis |
+| Keys | Pipeline | Command | Phase 1 | Phase 2 | Redis |
 |---|---|---|---|---|---|
 | 100K | 1 | GET | 38.4K | 41.4K | 40.8K |
 | 100K | 16 | GET | 605K | 622K | 618K |
@@ -218,71 +232,79 @@ Throughput (request/s):
 
 p99 (ms):
 
-| Số key | Pipeline | Lệnh | Giai đoạn 1 | Giai đoạn 2 | Redis |
+| Keys | Pipeline | Command | Phase 1 | Phase 2 | Redis |
 |---|---|---|---|---|---|
 | 100K | 100 | GET | 3.64 | 3.25 | 2.98 |
 | 1M | 100 | SET | 5.62 | 4.02 | 3.91 |
 | 1M | 100 | GET | 5.54 | 3.90 | 3.13 |
 
-Bộ nhớ (RSS) với 1M key: **280 MB** (giai đoạn 1: 100.6 MB, Redis: 73.1 MB).
-Với 100K key: 38.5 MB (Redis: 14.9 MB). `vmmap` khi có 1M key:
+Memory (RSS) with 1M keys: **280 MB** (phase 1: 100.6 MB, Redis: 73.1 MB).
+With 100K keys: 38.5 MB (Redis: 14.9 MB). `vmmap` with 1M keys:
 
 ```
-MALLOC_LARGE           148.5M   bảng hiện tại
-MALLOC_LARGE (empty)   137.2M   các bảng cũ đã free sau mỗi lần rehash, malloc vẫn giữ
+MALLOC_LARGE           148.5M   the current table
+MALLOC_LARGE (empty)   137.2M   old tables freed after each rehash, still held by malloc
 ```
 
-**Nhận xét**
+**Observations**
 
-- Đạt mục tiêu GET với 1M key: 393 → 223 ns (−43%), giờ nhanh hơn Redis (321 ns).
-  SET 1M key: 400 → 235 ns (−41%). Throughput tăng khoảng 42%.
-- Phần chậm thêm khi đi từ 100K lên 1M key giảm từ +221 ns xuống +78 ns (Redis:
-  +31 ns). Hash table bỏ được phần lớn chi phí cache miss, nhưng chưa bằng Redis,
-  vốn còn prefetch key nhờ `lookahead`.
-- Trong micro-benchmark (khi còn dùng `%`), lúc dữ liệu vừa cache (1K key) bảng mới
-  lại chậm hơn `unordered_map` 15–20%: không có cache miss thì chỉ còn công việc của
-  CPU, mà bảng mới làm thêm `mix()` và phép `hash % capacity_` (một phép chia).
-- Đổi `%` sang `&` nhanh hơn khoảng 8% ở 1K key, và không khác rõ ở 1M key: khi
-  dữ liệu vừa cache thì phép chia đáng kể, còn khi phải chờ bộ nhớ thì phép chia bị
-  che mất. Sau khi đổi, ở 1K key bảng mới chỉ còn chậm hơn `unordered_map` khoảng
-  3–5% (13.0–13.2 so với 12.6 ns); phần còn lại nhiều khả năng là `mix()`.
-- Không pipeline thì không đổi gì đáng kể: cả myredis lẫn Redis đều tăng 5–9% so với
-  lần đo trước, tức là do máy, không phải do hash table. Phần lớn thời gian vẫn nằm
-  trong kernel.
-- p99 tốt hơn rõ (1M GET 5.54 → 3.90 ms) nhưng vẫn kém Redis ở GET.
-- **Bộ nhớ tệ hơn nhiều**, vì hai lý do:
-  - Bảng đang dùng là 148.5 MB, khoảng 156 byte mỗi key (giai đoạn 1: khoảng 104).
-    Mỗi slot 72 byte (key 24, value 24, `optional<TimePoint>` 16, hash 8), cộng 2 byte
-    khoảng cách. 1M key vượt load 0.75 của 2^20 slot nên bảng gấp đôi lên 2^21:
-    khoảng một nửa số slot trống.
-  - 137 MB là các bảng cũ (74 MB, 37 MB, 18 MB, ...) đã free sau mỗi lần rehash.
-    malloc của macOS giữ các khối lớn này để dùng lại, nên chúng vẫn tính vào RSS.
+- GET target with 1M keys met: 393 → 223 ns (−43%), now faster than Redis
+  (321 ns). SET with 1M keys: 400 → 235 ns (−41%). Throughput up about 42%.
+- The extra cost of going from 100K to 1M keys dropped from +221 ns to +78 ns
+  (Redis: +31 ns). The hash table removes most of the cost of cache misses, but
+  not as much as Redis, which also prefetches keys thanks to `lookahead`.
+- In the micro-benchmark (still with `%`), when the data fits in cache (1K keys)
+  the new table was 15–20% slower than `unordered_map`: without cache misses only
+  CPU work is left, and the new table does extra work: `mix()` and
+  `hash % capacity_` (a division).
+- Switching `%` to `&` is about 8% faster at 1K keys, with no clear difference at
+  1M keys: when the data fits in cache the division matters, and when the CPU is
+  waiting for memory the division is hidden. After the switch, at 1K keys the new
+  table is only 3–5% slower than `unordered_map` (13.0–13.2 vs 12.6 ns); the rest
+  is most likely `mix()`.
+- Without pipelining nothing changed significantly: both myredis and Redis went
+  up 5–9% compared with the earlier run, so that is the machine, not the hash
+  table. Most of the time is still spent in the kernel.
+- p99 is clearly better (1M GET 5.54 → 3.90 ms) but still worse than Redis on GET.
+- **Memory is much worse**, for two reasons:
+  - The table in use is 148.5 MB, about 156 bytes per key (phase 1: about 104).
+    Each slot is 72 bytes (key 24, value 24, `optional<TimePoint>` 16, hash 8),
+    plus 2 bytes of distance. 1M keys exceed load 0.75 of 2^20 slots, so the
+    table doubles to 2^21: about half the slots are empty.
+  - 137 MB are old tables (74 MB, 37 MB, 18 MB, ...) freed after each rehash.
+    macOS malloc keeps these large blocks for reuse, so they still count in RSS.
 
-**Độ tin cậy:** Redis trong lần đo này cho số gần lần đo 2026-12-16 (1M key: GET
-2.04M so với 1.85M, SET 1.61M so với 1.57M), nên so hai giai đoạn của myredis là
-hợp lý. Redis GET 1M key vẫn dao động 1.77M–2.04M giữa các vòng. Mức cải thiện của
-myredis ở 1M key (khoảng 42%) lớn hơn nhiều so với mức nhiễu 15–20%.
+**Reliability:** Redis gave numbers close to the 2026-12-16 run (1M keys: GET
+2.04M vs 1.85M, SET 1.61M vs 1.57M), so comparing the two phases of myredis is
+fair. Redis GET with 1M keys still varied between 1.77M and 2.04M across rounds.
+myredis's improvement at 1M keys (about 42%) is much larger than the 15–20% noise.
 
-Micro-benchmark ở 1M key cũng dao động mạnh giữa các lần chạy: cùng một code (`%`),
-GET đo được 46.2 ns ở lần chạy đầu nhưng 33.5–37.9 ns ở lần chạy A/B. Lần chạy đầu
-có `&` cho 32.2 ns, trông như `&` nhanh hơn 30%, nhưng chạy A/B xen kẽ cho thấy gần
-như không khác.
+The micro-benchmark at 1M keys also varies a lot between runs: the same code
+(`%`) measured 46.2 ns for GET in the first run but 33.5–37.9 ns in the A/B run.
+The first run with `&` gave 32.2 ns, which looked like `&` was 30% faster, but
+the alternating A/B run shows almost no difference.
 
-**Bài học:**
-- Open addressing thắng rõ khi dữ liệu không vừa cache, nhưng có thể thua khi dữ liệu
-  vừa cache nếu mỗi lần tra tốn thêm việc tính toán. Phải đo nhiều cỡ dữ liệu mới thấy
-  được cả hai phía.
-- Muốn so hai phiên bản code thì build cả hai và chạy xen kẽ trong cùng một lần đo.
-  So số của hai lần chạy khác nhau có thể lệch tới 30% (như `%` và `&` ở 1M key).
-- RSS không chỉ là dữ liệu đang dùng: allocator giữ lại bộ nhớ đã free.
-  `vmmap --summary` tách được hai phần đó.
-- Với capacity lũy thừa của 2, load thật dao động từ 37.5% đến 75% tùy số key. Đo với
-  số key là lũy thừa của 2 thì load luôn là 50%, nên đổi `kMaxLoadFactor` sẽ không
-  thấy khác gì: phải đo thêm cỡ khác.
+**Lessons:**
+- Open addressing clearly wins when the data doesn't fit in cache, but can lose
+  when it does, if each lookup costs extra computation. Only measuring several
+  data sizes shows both sides.
+- To compare two versions of the code, build both and run them alternately in
+  the same session. Numbers from two separate runs can differ by up to 30% (as
+  with `%` and `&` at 1M keys).
+- RSS isn't only live data: the allocator keeps memory that was freed.
+  `vmmap --summary` separates the two.
+- With power-of-2 capacities, the real load ranges from 37.5% to 75% depending on
+  the key count. Measuring with key counts that are powers of 2 always gives load
+  50%, so changing `kMaxLoadFactor` shows no difference: other sizes must be
+  measured too.
 
-**Việc tiếp theo:**
-- Giảm slot từ 72 xuống 64 byte (đúng một cache line): lưu thời điểm hết hạn bằng một
-  `int64_t` với giá trị đặc biệt cho "không hết hạn", thay vì `optional` 16 byte.
-- Thử load tối đa cao hơn: khoảng 980K key vừa 2^20 slot nếu cho phép tới 0.95.
-- Trả bảng cũ cho hệ điều hành (`mmap`/`munmap` cho bảng lớn), hoặc rehash từng phần
-  (incremental rehash, có trong lộ trình) để không cần giữ cả bảng cũ lẫn bảng mới.
+**Next steps:**
+- Shrink the slot from 72 to 64 bytes: store the expiry time as one `int64_t`
+  with a special value for "no expiry", instead of a 16-byte `optional`. 64
+  divides the cache line evenly (128 bytes on Apple M chips, 64 on x86), so no
+  slot straddles two cache lines.
+- Try a higher maximum load: about 980K keys fit in 2^20 slots if up to 0.95 is
+  allowed.
+- Give old tables back to the OS (`mmap`/`munmap` for large tables), or rehash a
+  bit at a time (incremental rehash, on the roadmap) so the old and new tables
+  don't both have to be held at full size.

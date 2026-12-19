@@ -24,6 +24,7 @@ cmake --preset release && cmake --build --preset release                        
 ./build/release/myredis              # lắng nghe 127.0.0.1:6380
 redis-cli -p 6380 ping               # hiện trả "ERR not implemented yet" cho tới khi xong giai đoạn 1
 ./build/release/myredis_bench        # micro-benchmark (baseline std::unordered_map)
+./build/release/myredis_bench_memory # bộ nhớ của Store với 1M key (vài giây)
 scripts/bench_vs_redis.sh            # so với Redis thật (sau khi có GET/SET)
 scripts/bench.py                     # đo kỹ: tự bật server, 5 vòng xen kẽ, CPU mỗi request (~8 phút)
 ```

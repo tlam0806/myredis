@@ -96,4 +96,9 @@ if(MYREDIS_BUILD_BENCH)
   add_executable(myredis_bench bench/bench_hashmap.cpp)
   target_link_libraries(myredis_bench PRIVATE myredis_core benchmark::benchmark)
   myredis_warnings(myredis_bench)
+
+  # Memory used by Store per key: a plain program, not Google Benchmark.
+  add_executable(myredis_bench_memory bench/bench_memory.cpp)
+  target_link_libraries(myredis_bench_memory PRIVATE myredis_core)
+  myredis_warnings(myredis_bench_memory)
 endif()

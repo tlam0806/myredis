@@ -233,7 +233,7 @@ private:
 
     template <class Q>
     FindResult find_impl(const Q& key, std::size_t hash) const {
-        std::size_t index = hash % capacity_;
+        std::size_t index = hash & (capacity_ - 1);
         Distance cur = 1;
         while (distances_[index] >= cur) {
             if (distances_[index] == cur && hash == entries_[index].hash && key == entries_[index].key) {
@@ -256,7 +256,7 @@ private:
     template <class Q, class... Args>
     std::pair<V*, bool> try_emplace_with_hash(std::size_t hash, Q&& key, Args&&... args) {
         // TODO(phase 2)
-        std::size_t index = hash % capacity_;
+        std::size_t index = hash & (capacity_ - 1);
         Distance cur = 1;
         std::optional<Entry> entry;
         V* ret = nullptr;

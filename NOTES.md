@@ -25,21 +25,30 @@ Ghi rõ máy đo (CPU, số core, OS) và lệnh benchmark để có thể chạ
 
 ---
 
-## Baseline: std::unordered_map (giai đoạn 0)
+## Baseline: std::unordered_map (đo lại trên Mac, 2026-12-18)
 
-Máy: Linux VM aarch64, 4 core. Lệnh: `./build/release/myredis_bench`
+Máy: Apple M4, 10 core, macOS 26.5.1. Lệnh:
+`./build/release/myredis_bench --benchmark_repetitions=5 --benchmark_report_aggregates_only=true`
+(median của 5 lần; key dạng `key:123`, value 5 byte, truy cập ngẫu nhiên).
 
 | Số key | GET hit (ns/op) | SET overwrite (ns/op) |
 |---|---|---|
-| 1K | 14.7 | 18.3 |
-| 4K | 17.6 | 24.2 |
-| 32K | 19.3 | 81.7 |
-| 256K | 48.7 | 95.6 |
-| 1M | 83.7 | 139 |
+| 1K | 12.1 | 13.5 |
+| 4K | 15.8 | 16.8 |
+| 32K | 19.0 | 19.6 |
+| 256K | 30.9 | 31.1 |
+| 1M | 64.9 | 70.2 |
 
-Nhận xét: ns/op tăng khoảng 5–7 lần khi working set vượt khỏi cache. Đây là
-thứ hash table tự viết ở giai đoạn 2 phải cải thiện. Hãy đo lại trên Mac của
-bạn và thay bảng này bằng số của bạn.
+Nhận xét:
+- ns/op tăng khoảng 5 lần khi dữ liệu không còn nằm vừa cache (GET 12 → 65 ns).
+  Đây là thứ hash table tự viết ở giai đoạn 2 phải cải thiện.
+- Ở 256K key, kết quả dao động mạnh giữa các lần đo (17–37%), nên chỉ xem số ở
+  cỡ đó là ước lượng.
+- Trong server, GET với 1M key tốn khoảng 393 ns CPU mỗi request, mà ở đây tra
+  map chỉ 65 ns. Phần còn lại là parse, ghi reply, `malloc`. Ngoài ra, ở đây các
+  lần tra độc lập nhau nên CPU có thể chờ nhiều cache miss cùng lúc; trong server,
+  giữa hai lần tra có nhiều việc khác nên khó làm vậy. Vì thế micro-benchmark
+  nhiều khả năng đánh giá thấp giá của cache miss trong server thật.
 
 ---
 

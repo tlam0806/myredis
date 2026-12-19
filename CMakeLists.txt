@@ -73,6 +73,7 @@ if(MYREDIS_BUILD_TESTS)
     tests/test_resp.cpp
     tests/test_handler.cpp
     tests/test_store.cpp
+    tests/test_hash_table.cpp
     tests/test_server_smoke.cpp
   )
   target_link_libraries(myredis_tests PRIVATE myredis_core GTest::gtest_main)
@@ -93,6 +94,6 @@ if(MYREDIS_BUILD_BENCH)
   FetchContent_MakeAvailable(benchmark)
 
   add_executable(myredis_bench bench/bench_hashmap.cpp)
-  target_link_libraries(myredis_bench PRIVATE benchmark::benchmark)
+  target_link_libraries(myredis_bench PRIVATE myredis_core benchmark::benchmark)
   myredis_warnings(myredis_bench)
 endif()

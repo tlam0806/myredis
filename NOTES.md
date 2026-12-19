@@ -447,7 +447,139 @@ Loading 1M keys like `key:000000000042` into a
 
 **Next steps:**
 - Shrink the slot from 72 to 64 bytes: store the expiry time as one `int64_t`
-  with a special value for "no expiry", instead of a 16-byte `optional`.
+  with a special value for "no expiry", instead of a 16-byte `optional`. (Done,
+  with a `TimePoint` instead of an `int64_t`: see the next entry.)
 - Try a higher maximum load (up to about 0.95).
 - Incremental rehash (on the roadmap), so the old and new tables don't both have
   to be held at full size.
+
+---
+
+## 2026-12-19: Phase 2, the hash table slot shrinks from 72 to 64 bytes
+
+**Problem:** each slot of the table inside `Store` took 72 bytes:
+
+| Bytes | Field |
+|---|---|
+| 0–23 | key (`std::string`) |
+| 24–47 | value (`std::string`) |
+| 48–63 | expiry, `std::optional<TimePoint>`: 8 for the time, 1 for the flag, 7 of padding |
+| 64–71 | hash |
+
+`optional` adds a 1-byte flag, and the size of a struct is rounded up to a
+multiple of its alignment (8 here), so 7 bytes were wasted in each of the 2M
+slots at 1M keys. And 72 doesn't divide a cache line: on Apple M chips (128-byte
+lines) half the slots straddle two lines (16 slots fill 9 lines, and 8 of them
+cross a line boundary), and on x86 (64-byte lines) every slot does.
+
+**Change:** `Store::Entry::expires_at` is now a plain `TimePoint`, and the
+special value `Store::kNever = TimePoint::max()` means "no expiry".
+- `TimePoint` rather than a raw `int64_t`: the same 8 bytes and the same machine
+  code, but the compiler still refuses to mix it with plain numbers or other
+  units.
+- `max()` rather than zero: no real expiry reaches it (about 292 million years
+  in milliseconds), while zero is a real time for a clock that starts at its
+  epoch, as a test clock can.
+- The trap: never compute with `kNever` (`kNever + x` overflows). `ttl()`
+  compares with it before subtracting.
+- The slot is now 64 bytes: key 24, value 24, expiry 8, hash 8. That is two
+  slots per 128-byte line on Apple M chips and one per 64-byte line on x86, and
+  none straddle, since large tables come from `mmap` and start on a page
+  boundary. (libstdc++ on Linux has a 32-byte `std::string`, so there the slot
+  goes from 88 to 80 bytes.)
+
+**A slowdown that only measuring caught:** the first version of `find` checked
+`entry->expires_at <= now_()`, one comparison, since no time is later than
+`kNever`. Every test passed, but GET got 37% slower (1M keys: 56.6 → 77.6 ns),
+even at 10K keys, where everything fits in cache. The old check,
+`entry->expires_at && *entry->expires_at <= now_()`, never read the clock for a
+key without an expiry, because `&&` stops at the first false test. The new one
+read it on every lookup: a call through `std::function` plus a read of the
+system clock. That cost about 7 ns at 10K and 100K keys, and 21 ns at 1M keys
+(not investigated; a guess is that the call keeps the CPU from starting the next
+lookup's memory access early). The fix tests the cheap condition first:
+`entry->expires_at != kNever && entry->expires_at <= now_()`.
+
+Two new tests:
+- `KeysWithoutExpiryDontReadTheClock` counts clock reads during `get`,
+  `exists`, `ttl`, `incr` and `del` on keys without an expiry: it must be 0. On
+  the first version it was 5.
+- `EntryIsTheValueAndTheExpiryWithNoPadding`: a `static_assert` that
+  `Store::Entry` is exactly a `std::string` plus a `TimePoint`.
+
+**Results:**
+
+Machine: Apple M4, 10 cores, macOS 26.5.1.
+
+```sh
+./build/release/myredis_bench_memory [keys]
+# Store::get: 4M hits on random keys, median of 7 passes (a scratch program,
+# built once per version, the versions run alternately)
+scripts/bench.py --rounds 2 --servers myredis --myredis <binary>   # old, new, new, old
+```
+
+Memory (`myredis_bench_memory`, OS footprint):
+
+| Keys | 72-byte slot | 64-byte slot |
+|---|---|---|
+| 1M | 149.4–150.2 MiB | **133.3–134.0 MiB** (−11%) |
+| 100K | 19.3–19.4 MiB | **17.2 MiB** |
+
+2^21 slots × 8 bytes = 16 MiB, exactly the difference at 1M keys.
+
+`Store::get`, ns per hit (range over 3 alternating runs; the middle column comes
+from an earlier session):
+
+| Keys | 72-byte slot | 64-byte, clock read on every lookup | 64-byte, final |
+|---|---|---|---|
+| 1M | 56.6–57.5 | 77.5–78.5 | **52.7–53.2** (−7%) |
+| 100K | 15.2–15.5 | 22.7–23.4 | **14.1–14.3** (−7%) |
+| 10K | 19.4–19.7 | 26.0–26.5 | **19.0–19.2** (−2%) |
+
+Whole server (`scripts/bench.py`, pipeline 100, 50 clients). The machine slowed
+down during the run: without pipelining, where nearly all the time is spent in
+the kernel and the slot can't matter, throughput fell from 43.1K to 37.2K
+requests/s between the first run and the last. The runs went old, new, new, old,
+so each cell averages a version's two runs, which cancels a steady drift:
+
+| Keys | Command | 72-byte (req/s) | 64-byte (req/s) | 72-byte (CPU ns/req) | 64-byte (CPU ns/req) |
+|---|---|---|---|---|---|
+| 100K | SET | 2.85M | 2.94M | 167 | 158 |
+| 100K | GET | 2.93M | 3.07M | 154 | 142 |
+| 1M | SET | 2.40M | 2.50M | 239 | 224 |
+| 1M | GET | 2.46M | 2.59M | 228 | 212 |
+
+Server RSS: 152.0 → 135.9 MB with 1M keys, 21.4 → 19.2 MB with 100K keys.
+
+Every average leans the same way (3–5% more requests/s, 5–8% less CPU), but the
+same averaging still left 3–5% differences in the runs without pipelining, where
+the slot can't matter. And `Store::get` saves about 4 ns out of about 220 ns of
+CPU per request, about 2%. So the whole-server gain is within noise: the
+`Store::get` numbers above are the reliable ones.
+
+**Observations**
+- The gain is 7% once the table no longer fits in cache (100K and 1M keys) and
+  2% at 10K keys: what fewer slots straddling two lines, and more slots per
+  line, would give.
+- With 1M keys the table is now 134 MiB, 140 bytes per key (phase 1: 100.6 MB,
+  Redis: 73.1 MB). At 1M keys the table is only 48% full, so the maximum load
+  factor is the next lever.
+- Both versions are slower at 10K keys than at 100K. Not investigated yet.
+
+**Lessons:**
+- `optional<T>` costs a flag plus padding up to the alignment of `T`: 16 bytes
+  for an 8-byte `T`. A special value costs nothing, but it must be a value that
+  can never occur, and code must never compute with it.
+- Changing how data is stored can silently remove a shortcut the old code had
+  by accident: the "has a value" test of `optional` also skipped the clock
+  read. Tests check results, not cost, so only the benchmark caught it. A test
+  now counts clock reads.
+- A slowdown that stays the same when the data fits in cache points at extra
+  CPU work, not memory.
+
+**Next steps:**
+- Try a higher maximum load: 1M keys in 2^20 slots is a load of 0.954, so a
+  maximum of 0.96 would halve the table at that size.
+- Read the clock once per batch of commands instead of once per lookup of a key
+  that has an expiry, if such keys become common.
+- Incremental rehash (on the roadmap).

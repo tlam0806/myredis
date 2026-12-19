@@ -29,9 +29,16 @@ public:
     using TimePoint =
         std::chrono::time_point<std::chrono::steady_clock, std::chrono::milliseconds>;
 
+    // The expiry time of a key that never expires. A value of its own instead of
+    // an optional: optional<TimePoint> takes 16 bytes (8 for the time, 1 for the
+    // flag, 7 of padding), which made each hash table slot 72 bytes instead of
+    // 64 with libc++. No real expiry reaches it. Never compute with it
+    // (kNever + x overflows): compare with it first.
+    static constexpr TimePoint kNever = TimePoint::max();
+
     struct Entry {
         std::string value;
-        std::optional<TimePoint> expires_at;  // nullopt = never
+        TimePoint expires_at = kNever;
     };
 
     // `now` tells the current time. Tests pass a clock they can move by hand.

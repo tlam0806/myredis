@@ -1,27 +1,30 @@
 #!/usr/bin/env python3
-"""Đo myredis và Redis thật bằng redis-benchmark, nhiều vòng xen kẽ nhau.
+"""Measure myredis and real Redis with redis-benchmark, over several alternating rounds.
 
-Cách dùng (từ thư mục gốc của project):
+Usage (from the project root):
 
     cmake --preset release && cmake --build --preset release
-    scripts/bench.py                    # đầy đủ: 5 vòng, khoảng 8 phút
-    scripts/bench.py --quick            # 1 vòng, ít request: chỉ để thử nhanh
-    scripts/bench.py --servers myredis  # chỉ đo myredis, ví dụ so trước/sau một thay đổi
+    scripts/bench.py                    # full: 5 rounds, about 8 minutes
+    scripts/bench.py --quick            # 1 round, fewer requests: only for a quick try
+    scripts/bench.py --servers myredis  # measure myredis only, e.g. before/after a change
 
-Script tự bật hai server ở port riêng (16380 và 16379, để không đụng server
-đang chạy), nạp key, đo, rồi tắt server. Kết quả in ra dạng bảng markdown để
-dán vào NOTES.md; tiến độ in ra stderr.
+The script starts both servers on their own ports (16380 and 16379, so it
+doesn't touch servers already running), loads keys, measures, then stops the
+servers. Results are printed as markdown tables to paste into NOTES.md;
+progress goes to stderr.
 
-Cách đo:
-  - Mỗi vòng đo mỗi server một lần, đổi thứ tự giữa các vòng, để nhiễu nền
-    (chương trình khác trên máy) ảnh hưởng đều cả hai. Bảng in median, kèm
-    min–max của throughput để thấy độ nhiễu.
-  - Trước khi đo, nạp gần như đủ mọi key, để GET luôn tìm thấy key.
-  - Đọc thời gian CPU của tiến trình server trước và sau mỗi lần đo, chia cho
-    số request: "code" là thời gian chạy code của server (user time), "kernel"
-    là thời gian trong system call như read, write, kevent (system time).
-  - Khi pipeline lớn mà server dùng ít hơn khoảng 90% một core, thì client
-    (redis-benchmark) mới là chỗ nghẽn: con số đó không đo được server.
+How it measures:
+  - Each round measures each server once, swapping the order between rounds,
+    so background noise (other programs on the machine) affects both equally.
+    The table shows the median, plus the min–max of throughput to show the noise.
+  - Before measuring, it loads almost every key, so GET always finds its key.
+  - It reads the server process's CPU time before and after each measurement
+    and divides by the number of requests: "code" is time running server code
+    (user time), "kernel" is time in system calls such as read, write, kevent
+    (system time).
+  - When the pipeline is large but the server uses less than about 90% of a
+    core, the client (redis-benchmark) is the bottleneck: that number doesn't
+    measure the server.
 """
 
 import argparse
@@ -39,8 +42,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# Mỗi cấu hình: (số key, pipeline, số request mỗi lần đo). Đủ lớn để mỗi lần
-# đo kéo dài vài giây.
+# Each configuration: (number of keys, pipeline, requests per measurement).
+# Large enough for each measurement to last a few seconds.
 CONFIGS = [
     (100_000, 1, 250_000),
     (100_000, 16, 3_000_000),
@@ -69,7 +72,7 @@ def human(n):
 
 
 # ---------------------------------------------------------------------------
-# Server
+# Servers
 # ---------------------------------------------------------------------------
 
 def port_in_use(port):
@@ -81,7 +84,7 @@ def wait_until_ready(name, proc, port, timeout=10.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if proc.poll() is not None:
-            die(f"{name} thoát ngay khi khởi động (mã {proc.returncode})")
+            die(f"{name} exited right after starting (code {proc.returncode})")
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=1) as s:
                 s.sendall(b"*1\r\n$4\r\nPING\r\n")
@@ -90,11 +93,11 @@ def wait_until_ready(name, proc, port, timeout=10.0):
         except OSError:
             pass
         time.sleep(0.05)
-    die(f"{name} không trả lời PING sau {timeout:.0f} giây")
+    die(f"{name} did not answer PING within {timeout:.0f} seconds")
 
 
 def parse_ps_time(text):
-    """'3:04.56', '02:03:04.56' hoặc '1-02:03:04.56' -> số giây."""
+    """'3:04.56', '02:03:04.56' or '1-02:03:04.56' -> seconds."""
     days, _, rest = text.strip().rpartition("-")
     seconds = 0.0
     for part in rest.split(":"):
@@ -103,13 +106,13 @@ def parse_ps_time(text):
 
 
 def cpu_seconds(pid):
-    """(user, system): thời gian CPU tiến trình đã dùng từ lúc khởi động."""
+    """(user, system): CPU time the process has used since it started."""
     if sys.platform.startswith("linux"):
         with open(f"/proc/{pid}/stat") as f:
             fields = f.read().rpartition(")")[2].split()
         tick = os.sysconf("SC_CLK_TCK")
         return int(fields[11]) / tick, int(fields[12]) / tick
-    # macOS: utime là user time, time là user + system.
+    # macOS: utime is user time, time is user + system.
     out = subprocess.check_output(["ps", "-o", "utime=,time=", "-p", str(pid)], text=True)
     user, total = (parse_ps_time(x) for x in out.split())
     return user, total - user
@@ -121,11 +124,11 @@ def rss_mb(pid):
 
 
 # ---------------------------------------------------------------------------
-# Đo
+# Measuring
 # ---------------------------------------------------------------------------
 
 def redis_benchmark(port, test, requests, pipeline, keys):
-    """Một lần chạy redis-benchmark. Trả về (request/s, p50 ms, p99 ms)."""
+    """One redis-benchmark run. Returns (requests/s, p50 ms, p99 ms)."""
     cmd = ["redis-benchmark", "-p", str(port), "-t", test, "-n", str(requests),
            "-P", str(pipeline), "-r", str(keys), "-c", str(CLIENTS), "--csv"]
     out = subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=True).stdout
@@ -135,11 +138,11 @@ def redis_benchmark(port, test, requests, pipeline, keys):
         for row in csv.DictReader(lines[header:]):
             if row["test"] == test.upper():
                 return float(row["rps"]), float(row["p50_latency_ms"]), float(row["p99_latency_ms"])
-    die(f"không đọc được kết quả của redis-benchmark:\n{out}")
+    die(f"could not read redis-benchmark's output:\n{out}")
 
 
 def fill(port, keys):
-    # SET gấp 15 lần số key, chọn ngẫu nhiên: mỗi key bị sót với xác suất e^-15.
+    # 15 SETs per key, on random keys: each key is missed with probability e^-15.
     redis_benchmark(port, "set", keys * 15, 200, keys)
 
 
@@ -159,15 +162,15 @@ def measure(pid, port, test, requests, pipeline, keys):
 
 
 def run_all(procs, names, rounds, scale):
-    results = {}  # (số key, pipeline, lệnh, server) -> danh sách kết quả, mỗi vòng một
-    memory = {}   # số key -> {server: MB}
+    results = {}  # (keys, pipeline, command, server) -> list of results, one per round
+    memory = {}   # keys -> {server: MB}
     total = len(CONFIGS) * rounds * len(TESTS) * len(names)
     done = 0
     filled = None
     for keys, pipeline, requests in CONFIGS:
         requests //= scale
         if keys != filled:
-            log(f"Nạp {human(keys)} key...")
+            log(f"Loading {human(keys)} keys...")
             for name in names:
                 fill(PORTS[name], keys)
             memory[keys] = {name: rss_mb(procs[name].pid) for name in names}
@@ -179,13 +182,13 @@ def run_all(procs, names, rounds, scale):
                     m = measure(procs[name].pid, PORTS[name], test, requests, pipeline, keys)
                     results.setdefault((keys, pipeline, test, name), []).append(m)
                     done += 1
-                    log(f"[{done}/{total}] {human(keys)} key, pipeline {pipeline}, "
-                        f"{test.upper()}, {name}: {human(m['rps'])} request/s")
+                    log(f"[{done}/{total}] {human(keys)} keys, pipeline {pipeline}, "
+                        f"{test.upper()}, {name}: {human(m['rps'])} requests/s")
     return results, memory
 
 
 # ---------------------------------------------------------------------------
-# Báo cáo
+# Report
 # ---------------------------------------------------------------------------
 
 def machine():
@@ -201,18 +204,18 @@ def machine():
                     cpu = line.split(":", 1)[1].strip()
                     break
         os_name = f"{platform.system()} {platform.release()}"
-    return f"{cpu}, {os.cpu_count()} core, {os_name}"
+    return f"{cpu}, {os.cpu_count()} cores, {os_name}"
 
 
 def report(results, memory, names, rounds):
-    print(f"Máy: {machine()}")
+    print(f"Machine: {machine()}")
     if "redis" in names:
         version = subprocess.run(["redis-server", "--version"], capture_output=True, text=True).stdout
-        print(f"Redis: {version.split('v=')[1].split()[0]}, tắt persistence")
-    print(f"{CLIENTS} client, value 3 byte. Mỗi ô là median của {rounds} vòng.\n")
+        print(f"Redis: {version.split('v=')[1].split()[0]}, persistence off")
+    print(f"{CLIENTS} clients, 3-byte values. Each cell is the median of {rounds} rounds.\n")
 
-    print("| Số key | Pipeline | Lệnh | Server | request/s | min–max | p50 (ms) | p99 (ms) "
-          "| CPU code (ns/req) | CPU kernel (ns/req) | CPU server |")
+    print("| Keys | Pipeline | Command | Server | requests/s | min–max | p50 (ms) | p99 (ms) "
+          "| CPU code (ns/req) | CPU kernel (ns/req) | server CPU |")
     print("|---|---|---|---|---|---|---|---|---|---|---|")
     client_bound = []
     for (keys, pipeline, test, name), runs in results.items():
@@ -223,16 +226,16 @@ def report(results, memory, names, rounds):
               f"| {human(min(rps))}–{human(max(rps))} | {med('p50'):.2f} | {med('p99'):.2f} "
               f"| {med('user_ns'):.0f} | {med('kernel_ns'):.0f} | {med('cpu_pct'):.0f}% |")
         if pipeline > 1 and med("cpu_pct") < 90:
-            client_bound.append(f"{name}, {human(keys)} key, pipeline {pipeline}, {test.upper()}")
+            client_bound.append(f"{name}, {human(keys)} keys, pipeline {pipeline}, {test.upper()}")
 
-    print("\nBộ nhớ (RSS, MB) sau khi nạp key:\n")
-    print("| Số key | " + " | ".join(names) + " |")
+    print("\nMemory (RSS, MB) after loading the keys:\n")
+    print("| Keys | " + " | ".join(names) + " |")
     print("|---" * (len(names) + 1) + "|")
     for keys, by_server in memory.items():
         print(f"| {human(keys)} | " + " | ".join(f"{by_server[n]:.1f}" for n in names) + " |")
 
     if client_bound:
-        print("\nServer dùng dưới 90% một core, nên có thể client mới là chỗ nghẽn:")
+        print("\nThe server used less than 90% of a core, so the client may be the bottleneck:")
         for line in client_bound:
             print(f"- {line}")
 
@@ -240,28 +243,29 @@ def report(results, memory, names, rounds):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--servers", default="myredis,redis",
-                        help="server cần đo, cách nhau bởi dấu phẩy (mặc định: myredis,redis)")
-    parser.add_argument("--rounds", type=int, default=5, help="số vòng mỗi cấu hình (mặc định: 5)")
+                        help="servers to measure, comma-separated (default: myredis,redis)")
+    parser.add_argument("--rounds", type=int, default=5,
+                        help="rounds per configuration (default: 5)")
     parser.add_argument("--quick", action="store_true",
-                        help="1 vòng, ít request hơn 5 lần: chỉ để thử nhanh")
+                        help="1 round, 5 times fewer requests: only for a quick try")
     parser.add_argument("--myredis", type=Path, default=ROOT / "build" / "release" / "myredis",
-                        help="file chạy myredis cần đo (mặc định: build/release/myredis)")
+                        help="myredis executable to measure (default: build/release/myredis)")
     args = parser.parse_args()
 
     names = [n.strip() for n in args.servers.split(",") if n.strip()]
     if not names or any(n not in PORTS for n in names):
-        die("--servers chỉ nhận myredis và/hoặc redis")
+        die("--servers only accepts myredis and/or redis")
     rounds = 1 if args.quick else args.rounds
     scale = 5 if args.quick else 1
 
     for tool in ["redis-benchmark"] + (["redis-server"] if "redis" in names else []):
         if not shutil.which(tool):
-            die(f"không tìm thấy {tool}: cài bằng brew install redis")
+            die(f"{tool} not found: install it with brew install redis")
     if "myredis" in names and not args.myredis.exists():
-        die(f"không có {args.myredis}: chạy cmake --preset release && cmake --build --preset release")
+        die(f"{args.myredis} not found: run cmake --preset release && cmake --build --preset release")
     for name in names:
         if port_in_use(PORTS[name]):
-            die(f"port {PORTS[name]} đang có chương trình khác dùng")
+            die(f"port {PORTS[name]} is already used by another program")
 
     with tempfile.TemporaryDirectory() as tmp:
         commands = {
@@ -277,7 +281,7 @@ def main():
                 wait_until_ready(name, procs[name], PORTS[name])
             results, memory = run_all(procs, names, rounds, scale)
         except KeyboardInterrupt:
-            die("dừng giữa chừng")
+            die("stopped before the end")
         finally:
             for proc in procs.values():
                 proc.terminate()

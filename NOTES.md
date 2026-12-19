@@ -579,7 +579,125 @@ CPU per request, about 2%. So the whole-server gain is within noise: the
 
 **Next steps:**
 - Try a higher maximum load: 1M keys in 2^20 slots is a load of 0.954, so a
-  maximum of 0.96 would halve the table at that size.
+  maximum of 0.96 would halve the table at that size. (Measured: kept 0.75, see
+  the next entry.)
 - Read the clock once per batch of commands instead of once per lookup of a key
   that has an expiry, if such keys become common.
+- Incremental rehash (on the roadmap).
+
+---
+
+## 2026-12-19: Phase 2, maximum load factor sweep: keep 0.75
+
+**Problem:** with 1M keys the table is only 48% full (2^21 slots), so about half
+of its 132 MiB holds empty slots. A higher maximum load lets the table fill up
+more before it doubles. Is there a better value than 0.75?
+
+**Change:** none to the code: `kMaxLoadFactor` stays 0.75. Seven values were
+measured with a scratch program, built once per value against a copy of
+`hash_table.hpp` with that value and a measurement-only `mean_probe_distance()`.
+The table is `HashTable<std::string, Store::Entry, std::hash<std::string_view>>`,
+so slots are 64 bytes as in `Store`. For each value:
+- insert: average time per insert while loading the keys, regrowth included;
+- GET hit: 4M lookups of random keys that are there, median of 5 passes;
+- GET miss: 4M lookups of keys that aren't there, median of 5 passes;
+- erase + insert: erase up to 100K random keys, then insert them back, time per
+  key, median of 5 passes;
+- mean and max distance of an element from its home slot.
+
+Three rounds over the seven values, in reverse order in the second round. Each
+cell is the median of the three rounds; the largest spread of GET hit between
+rounds was 3.7 ns.
+
+**Results:**
+
+Machine: Apple M4, 10 cores, macOS 26.5.1. Times in ns.
+
+*Same table size, each filled to its maximum load* (2^20 slots, 66 MiB, the
+largest key count that doesn't regrow). This is the cost of the load itself:
+
+| Max load | Keys | Insert | GET hit | GET miss | Erase + insert | Mean distance | Max distance |
+|---|---|---|---|---|---|---|---|
+| **0.75** | 786K | 83.1 | **54.5** | 58.3 | 236 | 1.51 | 23 |
+| 0.80 | 839K | 88.5 | 68.3 | 65.1 | 286 | 2.01 | 27 |
+| 0.85 | 891K | 98.6 | 90.3 | 71.2 | 380 | 2.87 | 38 |
+| 0.875 | 918K | 105.9 | 97.4 | 78.2 | 434 | 3.55 | 53 |
+| 0.90 | 944K | 117.1 | 104.0 | 82.7 | 508 | 4.58 | 63 |
+| 0.95 | 996K | 165.5 | 112.7 | 89.6 | 899 | 9.78 | 108 |
+| 0.96 | 1.007M | 191.5 | 116.8 | 92.8 | 1097 | 12.43 | 134 |
+
+*Exactly 1M keys*, the capacity the table picks for itself:
+
+| Max load | Slots | Memory | Insert | GET hit | GET miss | Erase + insert |
+|---|---|---|---|---|---|---|
+| 0.75 | 2^21 | 132 MiB | 96.3 | 42.1 | 33.2 | 119 |
+| 0.80 | 2^21 | 132 MiB | 103.2 | 43.1 | 34.1 | 117 |
+| 0.85 | 2^21 | 132 MiB | 113.3 | 42.7 | 33.4 | 120 |
+| 0.875 | 2^21 | 132 MiB | 122.7 | 42.2 | 33.5 | 119 |
+| 0.90 | 2^21 | 132 MiB | 133.0 | 42.5 | 34.2 | 123 |
+| 0.95 | 2^21 | 132 MiB | 184.4 | 42.2 | 33.8 | 118 |
+| 0.96 | 2^20 | **66 MiB** | 184.3 | **113.4** | **94.0** | **971** |
+
+
+*Theory, and memory over all key counts:*
+
+| Max load | Mean distance, linear probing theory | Measured | Slots per key, average | Memory vs 0.75 |
+|---|---|---|---|---|
+| 0.75 | 1.50 | 1.51 | 1.92 | — |
+| 0.80 | 2.00 | 2.01 | 1.80 | −6% |
+| 0.85 | 2.83 | 2.87 | 1.70 | −12% |
+| 0.875 | 3.50 | 3.55 | 1.65 | −14% |
+| 0.90 | 4.50 | 4.58 | 1.60 | −17% |
+| 0.95 | 9.50 | 9.78 | 1.52 | −21% |
+| 0.96 | 12.00 | 12.43 | 1.50 | −22% |
+
+The theory column is Knuth's average for a successful search with linear
+probing, (1 + 1/(1 − load)) / 2 probes, minus the home slot itself. The average
+slots per key, 1 / (max load × ln 2), assumes key counts spread evenly on a log
+scale: with doubling, the real load always lies between half the maximum and the
+maximum.
+
+**Observations**
+- The cost of a lookup climbs fast with the load: from 0.75 to 0.80 GET is 25%
+  slower when the table is full, and 79% slower at 0.875. Erase + insert climbs
+  even faster (+84% at 0.875, 3.8× at 0.95), because both have to shift longer
+  runs of slots.
+- With 1M keys, every value from 0.75 to 0.95 gives the same table: 1M keys fit
+  in 2^20 slots only from a load of 0.954. Only 0.96 halves the memory, and then
+  GET is 2.7× slower and erase + insert 8× slower. A single key count can make a
+  value look useless (0.75 to 0.95) or magic (0.96).
+- Loading 1M keys still gets slower with a higher maximum (96 → 184 ns per
+  insert at 0.95) even though the final table is the same: every intermediate
+  table fills up to the maximum before it doubles.
+- Robin Hood doesn't shorten the average distance: the measured averages match
+  plain linear probing's within 4%. It only shortens the longest ones (the
+  hash table tests measured 22–24 with Robin Hood, 113–225 with plain linear
+  probing, on the same keys at about 76% full).
+- The lookup gets slower by more than the extra steps should cost. A guess, not
+  verified: the walk becomes long and of unpredictable length, so the CPU can't
+  guess where the loop ends, and can no longer start the memory access of the
+  next lookup early.
+
+**Decision:** keep 0.75. 0.80 saves 6% of memory on average for 25% slower GET
+in a full table, 0.875 and 0.90 cost 79–91% on GET for 14–17%, and 0.95 and
+0.96 more than double it for 21–22%. They would also break the test `CapacityIsAPowerOfTwoAndNeverTooFull`, which
+checks that the table is never more than 95% full.
+
+**Lessons:**
+- With a table that doubles, the maximum load factor changes memory only for the
+  key counts just below each doubling. Measure several key counts, plus the
+  worst point (just before regrowth), which decides the slowest lookups.
+- Check the theory first: linear probing's formula predicted the measured
+  distances within 4%, and with it the shape of the whole sweep.
+- Memory is better attacked through the layout: every empty slot still costs
+  66 bytes, and about half the slots are empty.
+
+**Next steps:**
+- A compact layout, like Python's `dict`: probe over an array of 4-byte indices
+  (plus the 2-byte distances), and keep the 64-byte entries themselves in a
+  dense array. With 1M keys: about 12 MiB of indices and distances plus 61 MiB
+  of entries, about 73 MiB instead of 132, if the entries array comes from
+  `mmap`, where pages never written cost no memory. It costs one more memory
+  access per lookup, which has to be measured.
+- Read the clock once per batch of commands (see the previous entry).
 - Incremental rehash (on the roadmap).

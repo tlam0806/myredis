@@ -701,3 +701,99 @@ checks that the table is never more than 95% full.
   access per lookup, which has to be measured.
 - Read the clock once per batch of commands (see the previous entry).
 - Incremental rehash (on the roadmap).
+
+---
+
+## 2026-12-20: myredis vs Redis on the current code, with max latency and a growth run
+
+**Problem:** the last comparison with Redis (2026-12-19) was made before the
+`mmap` and 64-byte-slot changes, and it could not show the next problem to fix.
+When the table doubles, it moves every element at once, inside one SET, and the
+single-threaded server answers nobody meanwhile. `scripts/bench.py` missed that
+for two reasons: it loads the keys before measuring, so no doubling happens
+during a measurement, and it reported p99, which one pause per doubling barely
+moves.
+
+**Change:** `scripts/bench.py` now also reports the **max** latency (the
+slowest request of a measurement), and ends with a **growth run**: each round
+starts a fresh, empty server and sends 3M SETs on random keys out of 100M
+(about 2.96M distinct keys), pipeline 16, so the table doubles during the
+measurement. Nothing changed in the server.
+
+**Results:**
+
+Machine: Apple M4, 10 cores, macOS 26.5.1. Redis 8.12.2, persistence off. 50
+clients, 3-byte values, median of 5 rounds alternating between the servers.
+
+```sh
+scripts/bench.py   # about 10 minutes
+```
+
+*Steady state* (keys loaded before measuring):
+
+| Keys | Pipeline | Command | myredis req/s | Redis req/s | myredis p99 (ms) | Redis p99 (ms) | myredis max (ms) | Redis max (ms) |
+|---|---|---|---|---|---|---|---|---|
+| 100K | 1 | SET | 40.8K | 41.2K | 1.57 | 1.69 | 2.17 | 2.29 |
+| 100K | 1 | GET | 40.1K | 40.5K | 1.76 | 1.74 | 2.73 | 2.83 |
+| 100K | 16 | SET | 631K | 624K | 1.43 | 1.64 | 2.22 | 2.58 |
+| 100K | 16 | GET | 631K | 634K | 1.52 | 1.42 | 2.25 | 2.16 |
+| 100K | 100 | SET | **2.86M** | 1.70M | 3.47 | 3.81 | 4.58 | 8.12 |
+| 100K | 100 | GET | **3.01M** | 2.20M | 3.32 | 2.99 | 4.70 | 4.05 |
+| 1M | 100 | SET | **2.51M** | 1.64M | 3.91 | 3.79 | 4.50 | 5.00 |
+| 1M | 100 | GET | **2.59M** | 2.07M | 3.77 | **3.10** | 4.44 | 4.17 |
+
+CPU running server code per request (ns), pipeline 100: 100K SET 169 vs 424,
+100K GET 152 vs 291, 1M SET 228 vs 450, 1M GET 213 vs 316.
+
+Memory (RSS) after loading: 100K keys 19.2 vs 14.9 MB, 1M keys **134.9 vs
+73.0 MB**.
+
+*Growth run* (fresh empty server, 3M SETs, almost all new keys):
+
+| Server | requests/s | p99 (ms) | max (ms), median | max (ms), min–max | RSS at the end |
+|---|---|---|---|---|---|
+| myredis | 592K | 1.79 | **38.0** | 37.3–59.5 | 266.6 MB |
+| Redis | 580K | 2.10 | **3.7** | 3.3–10.6 | 221.9 MB |
+
+*The pause itself*, without the network: a scratch program timed every
+`Store::set` while loading 2M keys into one `Store` (`-O2`, 3 runs):
+
+| | time |
+|---|---|
+| a typical SET (median) | 0.042 µs |
+| SET p99.99 | 1.2–1.6 µs |
+| the SET that doubles the table at 786,433 keys | 16.5–22.1 ms |
+| the SET that doubles the table at 1,572,865 keys | **33.4–46.6 ms** |
+
+**Observations**
+- Throughput with pipeline 100 is unchanged since 2026-12-19 within noise
+  (1M keys: SET 2.44M → 2.51M, GET 2.51M → 2.59M), still 25–68% above Redis.
+  CPU per request in server code is 40–67% of Redis's.
+- p99 at 1M keys is still worse than Redis on GET (3.77 vs 3.10 ms), while
+  throughput is higher. The cause is still not known.
+- Max latency is similar to Redis when the table doesn't grow (4–5 ms with
+  pipeline 100 for both).
+- When the table grows, the max latency is **38 ms vs 3.7 ms**: about one
+  doubling at 1.57M keys, exactly the pause the scratch program measured (33–47
+  ms). p99 doesn't see it (1.79 vs 2.10 ms, even better than Redis): one pause
+  per doubling is far fewer than 1% of the requests. Each doubling takes twice
+  as long as the previous one, so the one at 6.3M keys would take about 150 ms.
+- Redis doesn't pause because it rehashes incrementally: during a resize it
+  keeps both tables and moves a few buckets on each operation.
+- Memory: myredis still uses 1.85× Redis's memory at 1M keys. During the growth
+  run the gap is smaller (266.6 vs 221.9 MB at about 2.96M keys), because at
+  that count myredis's table is fuller (2.96M keys in 2^22 slots, 71%).
+
+**Lessons:**
+- p99 hides rare pauses. A pause once per doubling is invisible in p99 and
+  obvious in max: measure the max, or p99.99, when looking for stalls.
+- A benchmark that loads its data first never measures the cost of growing.
+  Measure the growth path on its own.
+
+**Next steps:**
+- Incremental rehash: during a doubling, keep the old table and move a few of
+  its slots on each insert. The minimum rate, if one step moves one element or
+  skips one empty slot: the old table (C slots, 0.75C elements) needs up to
+  1.75C steps, and the new table (2C slots) takes about 0.75C inserts before it
+  would have to grow itself, so 1.75 / 0.75 = 2.33, rounded up to 3 steps per
+  insert.

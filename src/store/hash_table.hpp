@@ -63,6 +63,9 @@ class HashTable {
 public:
     using Pool = ObjectPool<Element>;
 
+    // A key's hash as the table stores it: Hash's result, mixed and narrowed.
+    using HashValue = std::uint32_t;
+
     // Allocates nothing.
     HashTable() = default;
 
@@ -217,8 +220,62 @@ public:
         remove_slot_at(index);
     }
 
+    // -----------------------------------------------------------------------
+    // Prefetching, for a caller that knows which keys it will look up next
+    // (CommandBatch, src/server/command_batch.hpp).
+    //
+    //   const auto h = table.hash_of(key);   // once per key
+    //   table.prefetch_slot(h);              // early
+    //   ...                                  // other work while the line loads
+    //   table.prefetch_element(h);           // later: the slot is in cache now
+    //   ...
+    //   table.find(key);                     // the real lookup, mostly cache hits
+    //
+    // The two prefetch functions are hints: they change nothing, and their
+    // result is never used, so a hint that is wrong (the table changed in
+    // between, or the key isn't there) costs time but never correctness. They
+    // work on any table, also one with capacity 0, and never block.
+    // -----------------------------------------------------------------------
+
+    // The hash the table uses for `key` (any Q that Hash accepts).
+    template <class Q>
+    HashValue hash_of(const Q& key) const {
+        return get_hash(key);
+    }
+
+    // Asks the CPU to start loading the cache line of the home slot of a key
+    // whose hash is `hash`.
+    void prefetch_slot(HashValue hash) const {
+        if (capacity() == 0) {
+            return;
+        }
+        // TODO(phase 2)
+        __builtin_prefetch(&slots_[hash & (capacity() - 1)]);
+    }
+
+    // Asks the CPU to start loading the element that a key whose hash is
+    // `hash` most likely refers to. Reads slots to find it: call it after
+    // prefetch_slot(hash) had time to bring them into cache.
+    void prefetch_element(HashValue hash) const {
+        if (capacity() == 0) {
+            return;
+        }
+        if (pool_ == nullptr) {
+            return;
+        }
+        std::size_t index = hash & (capacity() - 1);
+        std::size_t cur = 0;
+        while (slots_[index].hash != kEmpty && distance_at(index, slots_[index].hash) >= cur) {
+            if (hash == slots_[index].hash) {
+                __builtin_prefetch(&(*pool_)[slots_[index].element]);
+                return;
+            }
+            ++cur;
+            index = increase_index(index);
+        }
+    }
+
 private:
-    using HashValue = std::uint32_t;
     using Index = typename Pool::Index;
 
     struct Slot {

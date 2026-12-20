@@ -8,7 +8,6 @@
 #include <cstdio>
 
 #include "net/socket.hpp"
-#include "server/handler.hpp"
 
 namespace myredis {
 
@@ -91,7 +90,7 @@ bool Server::on_readable(int fd, Connection& c) {
             return false;
         }
     }
-    if (!handle_input(c.in, c.out, store_)) c.closing = true;
+    if (!handler_.handle(c.in, c.out, store_)) c.closing = true;
     return flush(fd, c);
 }
 

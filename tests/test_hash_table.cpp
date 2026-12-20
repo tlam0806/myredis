@@ -441,6 +441,146 @@ TEST(HashTable, MovesKeepTheHashFunction) {
 }
 
 // ---------------------------------------------------------------------------
+// Prefetching: hash_of, prefetch_slot, prefetch_element
+//
+// A prefetch has no visible effect, so these tests check only that the hints
+// are safe: they work on any table, change nothing, don't call Hash, and never
+// read outside the table (run them under ASan). The benchmark checks that they
+// make lookups faster.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+long counted_hash_calls = 0;
+
+struct CountingHash {
+    std::size_t operator()(int key) const {
+        ++counted_hash_calls;
+        return std::hash<int>{}(key);
+    }
+};
+
+// Both hints for `key`, the way CommandBatch calls them.
+template <class Table, class Q>
+void prefetch_both(const Table& t, const Q& key) {
+    const auto h = t.hash_of(key);
+    t.prefetch_slot(h);
+    t.prefetch_element(h);
+}
+
+}  // namespace
+
+TEST(HashTable, HashOfIsTheSameForEqualKeysOfAnyType) {
+    StringTable t;
+    const std::string s = "some key";
+    EXPECT_EQ(t.hash_of(s), t.hash_of(std::string_view("some key")));
+    EXPECT_EQ(t.hash_of(s), t.hash_of("some key"));
+    EXPECT_NE(t.hash_of(s), t.hash_of("another key"));
+    StringTable other;
+    EXPECT_EQ(other.hash_of(s), t.hash_of(s)) << "the hash doesn't depend on the table's contents";
+}
+
+TEST(HashTable, PrefetchWorksOnTablesWithoutSlots) {
+    HashTable<int, int> no_slots;  // capacity 0, no array at all
+    prefetch_both(no_slots, 1);
+
+    HashTable<int, int> zero(std::hash<int>{}, 0);
+    prefetch_both(zero, 1);
+
+    HashTable<int, int> slots_but_no_pool(std::hash<int>{});  // 8 empty slots, no pool until an insert
+    for (int k = 0; k < 20; ++k) prefetch_both(slots_but_no_pool, k);
+
+    HashTable<int, int> moved_from;
+    for (int k = 0; k < 100; ++k) moved_from.try_emplace(k, k);
+    HashTable<int, int> taker(std::move(moved_from));
+    prefetch_both(moved_from, 5);  // NOLINT(bugprone-use-after-move)
+    prefetch_both(taker, 5);
+
+    HashTable<int, int> cleared;
+    for (int k = 0; k < 100; ++k) cleared.try_emplace(k, k);
+    cleared.clear();
+    for (int k = 0; k < 200; ++k) prefetch_both(cleared, k);
+    EXPECT_EQ(cleared.size(), 0u);
+}
+
+TEST(HashTable, PrefetchChangesNothingAndDoesNotCallHash) {
+    Tracked::live = 0;
+    {
+        TrackedTable t;
+        for (int k = 0; k < 1000; ++k) t.try_emplace(Tracked(k), k);
+        std::vector<const Tracked*> where;
+        for (int k = 0; k < 1000; ++k) where.push_back(t.find(Tracked(k)));
+        const int live = Tracked::live;
+        const std::size_t capacity = t.capacity();
+
+        const TrackedTable& ct = t;  // the hints work on a const table
+        for (int k = 0; k < 2000; ++k) prefetch_both(ct, Tracked(k));  // half of them missing
+
+        EXPECT_EQ(Tracked::live, live) << "a hint must not copy, build or destroy anything";
+        EXPECT_EQ(t.size(), 1000u);
+        EXPECT_EQ(t.capacity(), capacity);
+        for (int k = 0; k < 1000; ++k) ASSERT_EQ(t.find(Tracked(k)), where[k]) << k;
+        for (int k = 1000; k < 2000; ++k) ASSERT_EQ(t.find(Tracked(k)), nullptr) << k;
+    }
+
+    HashTable<int, int, CountingHash> t;
+    for (int k = 0; k < 1000; ++k) t.try_emplace(k, k);
+    std::vector<HashTable<int, int, CountingHash>::HashValue> hashes;
+    for (int k = 0; k < 2000; ++k) hashes.push_back(t.hash_of(k));
+    counted_hash_calls = 0;
+    for (auto h : hashes) {
+        t.prefetch_slot(h);
+        t.prefetch_element(h);
+    }
+    EXPECT_EQ(counted_hash_calls, 0) << "the hints take the hash: they must not compute it again";
+}
+
+// Long clusters, some of which wrap past the end of the array, with gaps left
+// by erase: a hint that reads slots must stop in time and wrap like a lookup.
+TEST(HashTable, PrefetchIsSafeOnLongAndWrappingClusters) {
+    for (std::size_t c = 0; c < 20; ++c) {
+        SCOPED_TRACE("every key hashes to " + std::to_string(c));
+        HashTable<int, int, ConstantHash> t(ConstantHash{c});
+        for (int k = 0; k < 300; ++k) t.try_emplace(k, k);
+        for (int k = 0; k < 300; k += 3) t.erase(k);
+        for (int k = 0; k < 400; ++k) prefetch_both(t, k);
+        EXPECT_EQ(t.size(), 200u);
+    }
+    for (std::size_t c = 0; c < 64; ++c) {
+        SCOPED_TRACE("a small table, every key hashes to " + std::to_string(c));
+        HashTable<int, int, ConstantHash> t(ConstantHash{c});
+        for (int k = 0; k < 6; ++k) t.try_emplace(k, k);  // 6 of 8 slots
+        for (int k = 0; k < 10; ++k) prefetch_both(t, k);
+        for (int k = 0; k < 6; ++k) ASSERT_NE(t.find(k), nullptr) << k;
+    }
+}
+
+// Hints computed before the table changed, used after: a hash whose key was
+// erased, or that points into an array that has since grown. Each must still
+// read only the current table.
+TEST(HashTable, StaleHintsAreSafe) {
+    std::mt19937 rng(7);
+    HashTable<int, int, CoarseHash> t;
+    std::unordered_map<int, int> model;
+    std::vector<HashTable<int, int, CoarseHash>::HashValue> old_hashes;
+    for (int step = 0; step < 100'000; ++step) {
+        const int key = static_cast<int>(rng() % 20'000);
+        old_hashes.push_back(t.hash_of(key));
+        if (rng() % 3 == 0) {
+            ASSERT_EQ(t.erase(key), model.erase(key) == 1);
+        } else {
+            t.try_emplace(key, key);
+            model.try_emplace(key, key);
+        }
+        const auto h = old_hashes[rng() % old_hashes.size()];
+        t.prefetch_slot(h);
+        t.prefetch_element(h);
+    }
+    ASSERT_EQ(t.size(), model.size());
+    for (const auto& [k, v] : model) ASSERT_NE(t.find(k), nullptr) << k;
+}
+
+// ---------------------------------------------------------------------------
 // Large tables: their memory goes back to the OS when they are freed
 // ---------------------------------------------------------------------------
 

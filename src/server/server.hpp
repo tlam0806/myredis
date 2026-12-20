@@ -6,6 +6,7 @@
 #include <unordered_map>
 
 #include "net/poller.hpp"
+#include "server/handler.hpp"
 #include "store/store.hpp"
 
 namespace myredis {
@@ -47,6 +48,7 @@ private:
     // TODO(phase 2): a flat array indexed by fd is faster than a hash map here.
     std::unordered_map<int, Connection> conns_;
     Store store_;  // shared by all connections of this server
+    InputHandler handler_;  // parses and runs each read's commands; reuses its buffers
     std::atomic<bool> running_{true};
 };
 

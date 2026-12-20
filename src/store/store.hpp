@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -85,6 +86,14 @@ public:
     // How long `key` has left to live.
     std::variant<std::chrono::milliseconds, NoExpiry, NoSuchKey> ttl(std::string_view key);
 
+    // Prefetching (see HashTable): hints that change nothing, for a caller that
+    // knows which keys come next. Call hash_of once per key, prefetch_slot early,
+    // prefetch_element later, then the real operation.
+    using KeyHash = std::uint32_t;
+    KeyHash hash_of(std::string_view key) const { return map.hash_of(key); }
+    void prefetch_slot(KeyHash hash) const { map.prefetch_slot(hash); }
+    void prefetch_element(KeyHash hash) const { map.prefetch_element(hash); }
+
     // Number of keys held in memory, including expired ones that nobody has
     // looked up since.
     std::size_t size() const { return map.size(); }
@@ -99,9 +108,10 @@ private:
     // Our own open-addressing table (phase 2), which grows a few elements at a
     // time instead of all at once, so no SET stalls the server while it doubles.
     // Hashing by string_view lets every lookup use the caller's view directly,
-    // without building a std::string. Elements move on insert and erase, so an
-    // Entry* is only valid until the next call that changes the map.
+    // without building a std::string. Entries live in a pool and never move, so
+    // an Entry* stays valid until that key is erased.
     IncrementalHashTable<std::string, Entry, std::hash<std::string_view>> map;
+    static_assert(std::is_same_v<KeyHash, decltype(map)::HashValue>);
 };
 
 }  // namespace myredis

@@ -428,3 +428,26 @@ TEST(StoreExpiry, UsesTheRealClockByDefault) {
     std::this_thread::sleep_for(milliseconds(60));
     EXPECT_FALSE(s.exists("k"));
 }
+
+// Prefetching is a hint: it must not change the store, not even remove an
+// expired key the way a lookup does.
+TEST(Store, PrefetchChangesNothing) {
+    FakeClock clock;
+    Store s(clock.source());
+    s.prefetch_slot(s.hash_of("empty store"));
+    s.prefetch_element(s.hash_of("empty store"));
+
+    for (int i = 0; i < 1000; ++i) s.set("k" + std::to_string(i), "v");
+    for (int i = 0; i < 1000; i += 2) s.expire("k" + std::to_string(i), std::chrono::seconds(1));
+    clock.advance(std::chrono::seconds(2));
+    ASSERT_EQ(s.size(), 1000u) << "expired keys stay until they are looked up";
+
+    for (int i = 0; i < 2000; ++i) {
+        const Store::KeyHash h = s.hash_of("k" + std::to_string(i));
+        s.prefetch_slot(h);
+        s.prefetch_element(h);
+    }
+    EXPECT_EQ(s.size(), 1000u) << "a prefetch must not remove expired keys";
+    EXPECT_EQ(s.get("k1"), "v");
+    EXPECT_EQ(s.get("k0"), std::nullopt);
+}

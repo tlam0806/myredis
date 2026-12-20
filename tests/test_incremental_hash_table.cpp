@@ -609,3 +609,68 @@ TEST(IncrementalHashTable, RandomOperationsWithAWeakHash) {
 TEST(IncrementalHashTable, RandomOperationsWhenEveryKeyCollides) {
     random_operations(ConstantHash{777}, 300, 60'000, 3);
 }
+
+// ---------------------------------------------------------------------------
+// Prefetching
+// ---------------------------------------------------------------------------
+
+TEST(IncrementalHashTable, PrefetchWorksBeforeTheFirstInsertAndAfterClear) {
+    Table t;  // no pool, no slots
+    t.prefetch_slot(t.hash_of(1));
+    t.prefetch_element(t.hash_of(1));
+
+    for (int k = 0; k < 1000; ++k) t.try_emplace(k, k);
+    t.clear();
+    for (int k = 0; k < 2000; ++k) {
+        t.prefetch_slot(t.hash_of(k));
+        t.prefetch_element(t.hash_of(k));
+    }
+    EXPECT_EQ(t.size(), 0u);
+}
+
+// During a migration, keys are in either table. The hints must read both
+// safely, and must not do migration steps: they are const, and a GET that only
+// prefetches must not move anything.
+TEST(IncrementalHashTable, PrefetchDuringAMigrationChangesNothing) {
+    Table t;
+    const int end = insert_until_a_migration_starts(t, 0, 1000, same);
+    ASSERT_GT(end, 0);
+    for (int k = end; k < end + 50; ++k) t.try_emplace(k, k);  // some steps done
+    ASSERT_TRUE(t.migrating());
+
+    const std::size_t size = t.size();
+    std::vector<const int*> where;
+    for (int k = 0; k < end + 50; ++k) where.push_back(t.find(k));
+
+    std::vector<Table::HashValue> hashes;
+    for (int k = 0; k < 2 * end; ++k) hashes.push_back(t.hash_of(k));
+    hash_calls = 0;
+    const Table& ct = t;
+    for (auto h : hashes) {
+        ct.prefetch_slot(h);
+        ct.prefetch_element(h);
+    }
+    EXPECT_EQ(hash_calls, 0) << "the hints take the hash: they must not compute it again";
+    EXPECT_TRUE(t.migrating());
+    EXPECT_EQ(t.size(), size);
+    for (int k = 0; k < end + 50; ++k) ASSERT_EQ(t.find(k), where[k]) << k;
+}
+
+// Hints computed during a migration, used after it ended and the old table
+// was freed (and the other way round).
+TEST(IncrementalHashTable, StaleHintsAcrossMigrationsAreSafe) {
+    Table t;
+    std::vector<Table::HashValue> hashes;
+    for (int k = 0; k < 300'000; ++k) {
+        hashes.push_back(t.hash_of(k));
+        t.try_emplace(k, k);
+        if (k % 7 == 0) t.erase(k / 2);
+        const Table::HashValue h = hashes[(static_cast<std::size_t>(k) * 2654435761u) % hashes.size()];
+        t.prefetch_slot(h);
+        t.prefetch_element(h);
+    }
+    // Key j was erased if some k < 300,000 with k % 7 == 0 has k / 2 == j.
+    expect_keys(t, 300'000, [](int j) {
+        return ((2 * j) % 7 == 0 && 2 * j < 300'000) || ((2 * j + 1) % 7 == 0 && 2 * j + 1 < 300'000);
+    });
+}

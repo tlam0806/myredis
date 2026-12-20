@@ -1068,3 +1068,121 @@ Step 1 alone (hash instead of distance, elements still in the slots) cost
   allocated, with the free slots scattered through them.
 - The pool's 32-bit index caps it at 2^32 objects, and nothing checks for that
   limit yet.
+
+---
+
+## 2026-12-21: Phase 2, pipelined commands run in groups with prefetching: +22% GET at 1M keys
+
+**Problem:** the previous entry left every GET hit waiting on two cache misses
+in a row, the slot and then the element in the pool. The server handled one
+command at a time, so these misses came one after another, even though with a
+pipeline the next commands were already sitting in the input buffer. At 1M
+keys and pipeline 100 a GET took 266 ns of CPU.
+
+**Change:** group prefetching. While the CPU waits for one key's memory, it
+issues loads for the next keys, so the misses of a group overlap.
+- `InputHandler` (`src/server/handler.hpp`) parses every complete command of
+  a read into a reused vector of `string_view`s, hands them to `CommandBatch`,
+  and only then erases the consumed bytes from the input. The views point
+  into the input buffer, so erasing first would corrupt the commands.
+- `CommandBatch` (`src/server/command_batch.cpp`) takes the commands 16 at a
+  time. For each group, three passes:
+  1. hash each command's key (its second word) and prefetch its home slot;
+  2. prefetch each key's element: walk the slots, which are in cache by now,
+     to the first slot with the same hash;
+  3. run the commands in order with the existing `execute()`.
+  Commands without an argument (bare `PING`) are skipped in passes 1 and 2.
+- Only the hashes are kept between the passes, never a slot or an element: a
+  SET or DEL earlier in the group can move slots, and a migration can move
+  them to the other table. Pass 3 does every lookup again, in order, so the
+  replies are exactly those of running the commands one by one. A prefetch is
+  only a hint: a wrong one costs time, never correctness.
+- New `HashTable` / `IncrementalHashTable` / `Store` methods: `hash_of`,
+  `prefetch_slot`, `prefetch_element` (`__builtin_prefetch`). During a
+  migration, the incremental table guesses the table from the key's home slot
+  in the old table: before the cursor, it has moved to the new table.
+- Why groups of a fixed size, instead of prefetching the whole read: one read
+  can hold thousands of commands. Prefetching all of them before running the
+  first would evict the early lines before they are used, and a core can only
+  keep a limited number of misses in flight.
+- Why not keep each slot's index from pass 2 to skip the final lookup: it
+  can be stale after an earlier command of the group, and checking that it
+  isn't costs as much as the lookup, which now hits the cache.
+- The `cmd_*` functions are unchanged: the final lookup hashes the key a
+  second time. `handle_input`, the phase 1 loop, stays as the reference the
+  tests compare against.
+- 25 new tests (196 in all): 10 on prefetching (empty tables, tables without
+  a pool, wrapping clusters, stale hashes across erases and migrations, no
+  call to the hash function, nothing changed), 8 on `CommandBatch` against
+  `execute()`, 7 on `InputHandler` against `handle_input` (split reads,
+  protocol errors, random streams). A scratch draft was checked against 15
+  deliberately broken copies, all caught under ASan + UBSan.
+
+**Results:**
+
+Machine: Apple M4, 10 cores, macOS 26.5.1. 50 clients, 3-byte values, median
+of 5 rounds. "Before" is `d3228b7` (previous entry). The two versions ran one
+after the other, not alternating, so small differences are within the drift
+between runs.
+
+```sh
+scripts/bench.py --servers myredis --myredis <before>/build/release/myredis
+scripts/bench.py --servers myredis
+```
+
+| Keys | Pipeline | Command | req/s before | **req/s now** | p99 (ms) before → now | CPU code (ns/req) before → now |
+|---|---|---|---|---|---|---|
+| 100K | 1 | SET | 43.4K | 39.7K | 1.33 → 1.76 | 1080 → 1160 |
+| 100K | 1 | GET | 42.7K | 39.5K | 1.31 → 1.75 | 1040 → 1120 |
+| 100K | 16 | SET | 660K | 631K | 1.72 → 1.57 | 210 → 207 |
+| 100K | 16 | GET | 655K | 631K | 1.61 → 1.61 | 197 → 197 |
+| 100K | 100 | SET | 3.11M | 2.97M | 3.16 → 3.29 | 147 → 156 |
+| 100K | 100 | GET | 3.23M | 3.13M | 3.05 → 3.15 | 136 → 137 |
+| 1M | 100 | SET | 2.24M | **2.76M** | 4.33 → 3.57 | 281 → **179** |
+| 1M | 100 | GET | 2.32M | **2.84M** | 4.18 → 3.46 | 266 → **171** |
+
+At 1M keys the min–max ranges don't overlap (GET 2.31–2.32M before,
+2.82–2.87M now). Memory is unchanged (73 MB at 1M keys), and so is the growth
+run (632K → 619K req/s, max 2.6 → 2.8 ms).
+
+**Observations**
+- At 1M keys and pipeline 100: +22% GET, +23% SET, a third less CPU per
+  request, and p99 down 17%. Redis did 2.03M GET/s in the previous entry, so
+  myredis is now about 40% faster on that test.
+- It more than gives back the 12–13% the object pool cost at 1M keys (GET
+  2.64M before the pool, 2.84M now).
+- At 100K keys the slots and elements fit in the 16 MiB L2 cache: there is
+  little to hide, and pipeline 100 is 3–5% slower, the cost of hashing every
+  key twice and walking its slots one more time.
+- At pipeline 1 and 16 the code CPU per request barely changed, but the
+  kernel time per request went up too (17.4 → 19.1 µs at pipeline 1), which
+  this change doesn't touch: most of that gap is drift between the two runs.
+
+**Lessons:**
+- Prefetching needs independent work to overlap with. Pipelining provides
+  it: the next commands are already in the buffer.
+- Keep only what can't go stale. Hashes stay valid; positions in a table that
+  earlier commands modify don't.
+- A hint can't be tested for being right, only for being safe. The tests
+  catch out-of-bounds reads (empty table, wrapping cluster, missing pool) under
+  ASan, but a prefetch of the wrong line passes them all; only the benchmark
+  shows whether it helps.
+- A `string_view` is only as alive as the buffer it points into: erasing the
+  consumed input before running the commands corrupted the first command.
+- A gain that depends on cache misses only shows when the data is bigger than
+  the cache: 1M keys gained 22%, 100K keys lost 3%.
+
+**Next steps (problems to solve):**
+- At 100K keys, pipeline 100 is 3–5% slower: every key is hashed twice and its
+  slots walked twice, and when the data is in cache that costs more than the
+  prefetch saves.
+- An element is 56 bytes, so about 3 elements in 8 cross a 128-byte line, and
+  the prefetch brings only the first line. The value and the expiry time, which
+  a GET reads, are the part that lands in the second.
+- During a migration the guess "home slot before the cursor means the key has
+  moved" is wrong for the wrapped keys at the start of the old table.
+- `bench.py` measures one binary per run: comparing two builds of myredis
+  can't alternate rounds, so drift between the runs isn't separated from the
+  change.
+- No limit on what one read can queue: a client that streams a huge pipeline
+  fills the input, the command vector and the output before anything is sent.

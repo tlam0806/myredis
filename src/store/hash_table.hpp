@@ -49,6 +49,14 @@ public:
         std::fill_n(distances_, capacity_, Distance{0});
     }
 
+    void swap(HashTable& other) noexcept {
+        std::swap(hash_, other.hash_);
+        std::swap(size_, other.size_);
+        std::swap(capacity_, other.capacity_);
+        std::swap(distances_, other.distances_);
+        std::swap(entries_, other.entries_);
+    }
+
     HashTable(const Hash& hash, std::size_t capacity) : 
         hash_(hash),
         capacity_(capacity),
@@ -111,8 +119,8 @@ public:
     // `args` untouched (not even moved from), like std::unordered_map.
     template <class Q, class... Args>
     std::pair<V*, bool> try_emplace(Q&& key, Args&&... args) {
-        if (needs_rehash()) {
-            rehash(std::max(kInitialCapacity, capacity_ * 2));
+        if (would_grow()) {
+            rehash(grown_capacity());
         }
         return try_emplace_with_hash(get_hash(key), std::forward<Q>(key), std::forward<Args>(args)...);
     }
@@ -128,16 +136,7 @@ public:
         if (!found) {
             return false;
         }
-        std::size_t next_index = increase_index(index);
-        while (distances_[next_index] > 1) { 
-            entries_[index] = std::move(entries_[next_index]);
-            distances_[index] = distances_[next_index] - 1;
-            index = next_index;
-            next_index = increase_index(next_index);
-        }
-        std::destroy_at(entries_ + index);
-        distances_[index] = 0;
-        --size_;
+        erase_at(index);
         return true;
     }
 
@@ -174,6 +173,39 @@ public:
         return distance;
     }
 
+    // -----------------------------------------------------------------------
+    // Hooks for IncrementalHashTable (store/incremental_hash_table.hpp), which
+    // drains one table into another a few slots at a time.
+    // -----------------------------------------------------------------------
+
+    // True when inserting one more key that isn't in the table yet would make
+    // the table regrow.
+    bool would_grow() const {
+        return size() == capacity() || load_factor() > kMaxLoadFactor;
+    }
+
+    std::size_t grown_capacity() const { 
+        return std::max(kInitialCapacity, capacity_ * 2); 
+    }
+
+    // Whether slot `index` (less than capacity()) holds an element.
+    bool occupied_at(std::size_t index) const {
+        return distances_[index] > 0;
+    }
+
+    // Moves the element in slot `index` (which must hold one) into `other`,
+    // which must not hold its key yet, and removes it from this table with
+    // backward shift: afterwards, slot `index` may hold another element that
+    // slid back into it. Reuses the stored hash: Hash is not called.
+    void move_entry_to(std::size_t index, HashTable& other) {
+        // TODO(phase 2)
+        if (distances_[index] == 0) {
+            return;
+        }
+        Entry& entry = entries_[index];
+        other.try_emplace_with_hash(entry.hash, std::move(entry.key), std::move(entry.value));
+        erase_at(index);
+    }
 
 private:
     constexpr static std::size_t kInitialCapacity = 8;
@@ -186,6 +218,19 @@ private:
     // and a whole page (16 KiB on Apple M chips) per array, so small tables,
     // which are the many and the ones that regrow most often, use malloc.
     constexpr static std::size_t kMmapThreshold = std::size_t{1} << 20;  // 1 MiB
+
+    void erase_at(std::size_t index) {
+        std::size_t next_index = increase_index(index);
+        while (distances_[next_index] > 1) { 
+            entries_[index] = std::move(entries_[next_index]);
+            distances_[index] = distances_[next_index] - 1;
+            index = next_index;
+            next_index = increase_index(next_index);
+        }
+        std::destroy_at(entries_ + index);
+        distances_[index] = 0;
+        --size_;
+    }
 
     template<typename T>
     static T* allocate(std::size_t n) {
@@ -233,10 +278,6 @@ private:
         Distance distance;
     };
 
-    bool needs_rehash() {
-        return size() == capacity() || load_factor() > kMaxLoadFactor;
-    }
-
     double load_factor() const noexcept {
         return 1.0 * size() / capacity();
     }
@@ -274,14 +315,6 @@ private:
             ++cur;
         }
         return {false, index, cur};
-    }
-
-    void swap(HashTable& other) noexcept {
-        std::swap(hash_, other.hash_);
-        std::swap(size_, other.size_);
-        std::swap(capacity_, other.capacity_);
-        std::swap(distances_, other.distances_);
-        std::swap(entries_, other.entries_);
     }
 
     template <class Q, class... Args>

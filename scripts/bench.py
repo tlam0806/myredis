@@ -58,7 +58,8 @@ CONFIGS = [
 TESTS = ("set", "get")
 # Growth run: SETs on random keys out of a huge key space, so almost every SET
 # adds a new key (3M requests give about 2.96M distinct keys). myredis's table
-# doubles at 0.75 load, the last time at about 1.57M keys.
+# starts doubling at 0.75 load, the last time at about 1.57M keys; that doubling
+# is spread over the next inserts and ends at about 2.8M keys.
 GROWTH_REQUESTS = 3_000_000
 GROWTH_KEYSPACE = 100_000_000
 GROWTH_PIPELINE = 16

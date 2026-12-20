@@ -11,7 +11,7 @@
 #include <utility>
 #include <variant>
 
-#include "store/hash_table.hpp"
+#include "store/incremental_hash_table.hpp"
 
 namespace myredis {
 
@@ -96,11 +96,12 @@ private:
 
     std::function<TimePoint()> now_;
 
-    // Our own open-addressing table (phase 2). Hashing by string_view lets every
-    // lookup use the caller's view directly, without building a std::string.
-    // Elements move on insert and erase, so an Entry* is only valid until the
-    // next call that changes the map.
-    HashTable<std::string, Entry, std::hash<std::string_view>> map;
+    // Our own open-addressing table (phase 2), which grows a few elements at a
+    // time instead of all at once, so no SET stalls the server while it doubles.
+    // Hashing by string_view lets every lookup use the caller's view directly,
+    // without building a std::string. Elements move on insert and erase, so an
+    // Entry* is only valid until the next call that changes the map.
+    IncrementalHashTable<std::string, Entry, std::hash<std::string_view>> map;
 };
 
 }  // namespace myredis

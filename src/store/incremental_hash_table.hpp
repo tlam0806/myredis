@@ -1,9 +1,10 @@
 #pragma once
 
+#include <cassert>
 #include <cstddef>
 #include <functional>
+#include <memory>
 #include <utility>
-#include <cassert>
 
 #include "store/hash_table.hpp"
 
@@ -35,11 +36,16 @@ namespace myredis {
 //    the old table is empty, the migration is over and its memory is freed.
 //  - find stays const and does no migration work. migrate() lets the event loop
 //    finish a migration while the server is idle (later, not in this part).
+//  - Both tables use one ObjectPool, owned here, where the elements live. A
+//    migration step moves an 8-byte slot from one table to the other; the
+//    element itself never moves. The pool is on the heap, so moving this object
+//    doesn't move it.
 //
 // Lookups take any type Q, as in HashTable.
 //
-// Pointers returned by find() and try_emplace() are invalidated by the next
-// try_emplace(), erase(), clear() or migrate(): those may move elements.
+// Pointers returned by find() and try_emplace() stay valid until that element
+// is erased, or the table is cleared or destroyed: migrations move slots, not
+// elements.
 template <class K, class V, class Hash = std::hash<K>>
 class IncrementalHashTable {
 public:
@@ -51,8 +57,11 @@ public:
     // rounded up.
     static constexpr std::size_t kStepsPerInsert = 3;
 
+    // Allocates nothing.
     IncrementalHashTable() = default;
-    explicit IncrementalHashTable(const Hash& hash) : hash_(hash), table_(hash) {}
+
+    explicit IncrementalHashTable(const Hash& hash)
+        : hash_(hash), pool_(std::make_unique<Pool>()), table_(*pool_, hash, Table().grown_capacity()) {}
 
     // Not copyable: Store doesn't need it, and a copy made in the middle of a
     // migration would have to keep the old table's exact slot layout (a copy
@@ -63,7 +72,18 @@ public:
 
     // `other` is left empty, with no migration under way, and can still be used.
     IncrementalHashTable(IncrementalHashTable&& other) noexcept = default;
-    IncrementalHashTable& operator=(IncrementalHashTable&& other) noexcept = default;
+
+    // Not `= default`: that would assign pool_ first, destroying this object's
+    // pool while its tables still hold elements in it.
+    IncrementalHashTable& operator=(IncrementalHashTable&& other) noexcept {
+        IncrementalHashTable tmp(std::move(other));
+        std::swap(hash_, tmp.hash_);
+        std::swap(pool_, tmp.pool_);
+        table_.swap(tmp.table_);
+        old_.swap(tmp.old_);
+        std::swap(cursor_, tmp.cursor_);
+        return *this;  // tmp's destructor frees the old contents, tables first, then their pool
+    }
 
     // Elements in both tables.
     std::size_t size() const {
@@ -114,7 +134,8 @@ public:
             if (V* v = table_.find(key)) {
                 return std::make_pair(v, false);
             }
-            old_ = HashTable<K, V, Hash>(hash_, table_.grown_capacity());
+            if (!pool_) pool_ = std::make_unique<Pool>();
+            old_ = Table(*pool_, hash_, table_.grown_capacity());
             old_.swap(table_);
             cursor_ = 0;
         }
@@ -166,13 +187,18 @@ public:
 
 private:
     void free_old() {
-        old_ = HashTable<K, V, Hash>();
+        old_ = Table();
     }
 
-    // Change these if you like.
+    using Table = HashTable<K, V, Hash>;
+    using Pool = typename Table::Pool;
+
     Hash hash_{};
-    HashTable<K, V, Hash> table_;  // takes new keys
-    HashTable<K, V, Hash> old_;    // drained during a migration, empty otherwise
+    // Declared before the tables, so it is destroyed after them: their
+    // destructors release their elements into it. Null until the first insert.
+    std::unique_ptr<Pool> pool_;
+    Table table_;  // takes new keys
+    Table old_;    // drained during a migration, empty otherwise
     std::size_t cursor_ = 0;       // the slots of old_ before it are empty
 };
 

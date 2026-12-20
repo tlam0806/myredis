@@ -1,98 +1,108 @@
 #pragma once
 
-#include <cstddef>
-#include <functional>
-#include <optional>
-#include <utility>
-#include <vector>
-#include <memory>
-#include <cstdint>
-#include <bit>
-#include <cmath>
-#include <sys/mman.h> 
-#include <new>
 #include <algorithm>
+#include <bit>
+#include <cassert>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <new>
+#include <utility>
+
+#include <sys/mman.h>
+
+#include "store/object_pool.hpp"
 
 namespace myredis {
 
 // Open-addressing hash table with Robin Hood probing. Phase 2: replaces
 // std::unordered_map inside Store.
 //
-// Design (decided 2026-12-18):
-//  - One array of slots, no node per element. Each entry holds the key, the
-//    value and the key's hash. The hash is compared before the key (cheap), and
-//    reused when the table grows (no rehashing of keys).
-//  - Robin Hood insertion: an element further from its home entry takes the entry
-//    of one that is closer to its own home; the displaced one moves on.
+// Design (decided 2026-12-18, slots changed 2026-12-20):
+//  - The array holds 8-byte slots: the key's 32-bit hash and the 32-bit index
+//    of its element (key and value) in an ObjectPool. An empty slot costs 8
+//    bytes instead of a whole element. The hash is compared before the key, so
+//    a probe touches the pool only for a likely match, and it is reused when
+//    the table grows (no rehashing of keys, and no element moves).
+//  - Hash 0 marks an empty slot: a key whose hash is 0 is stored as 1. An
+//    element's distance from its home slot is computed from its hash.
+//  - Robin Hood insertion: an element further from its home slot takes the
+//    slot of one that is closer to its own home; the displaced one moves on.
 //  - Erase by backward shift, no tombstones.
-//  - Capacity is 0 or a power of two, so entry = hash & (capacity - 1). The hash
-//    is mixed first: std::hash<int> returns the number itself, so without mixing
-//    keys that share their low bits would all get the same home entry.
-//  - Maximum load: your choice, between 50% and 95%. Tune it with the benchmark.
+//  - Capacity is 0 or a power of two (at most 2^32: the hash picks the home
+//    slot), so home slot = hash & (capacity - 1). The hash is mixed first:
+//    std::hash<int> returns the number itself, so without mixing keys that
+//    share their low bits would all get the same home slot.
+//  - Maximum load 0.75.
+//
+// The pool: a table built with a Pool& uses that pool and doesn't own it (the
+// pool must outlive the table); IncrementalHashTable gives one pool to both of
+// its tables, so a migration moves only slots. A table built without one
+// creates its own pool at its first insert.
 //
 // Lookups take any type Q that Hash accepts and that compares with K using ==.
 // With K = std::string and Hash = std::hash<std::string_view>, a lookup by
 // std::string_view builds no std::string.
 //
-// Pointers returned by find() and try_emplace() are invalidated by the next
-// try_emplace(), erase(), clear() or reserve(): those may move elements.
+// Pointers returned by find() and try_emplace() stay valid until that element
+// is erased, or the table is cleared or destroyed: elements live in the pool,
+// which never moves them, not even when the table grows.
 template <class K, class V, class Hash = std::hash<K>>
 class HashTable {
+    struct Element {
+        K key;
+        V value;
+
+        template <class Q, class... Args>
+        Element(std::in_place_t, Q&& k, Args&&... args)
+            : key(std::forward<Q>(k)), value(std::forward<Args>(args)...) {}
+    };
+
 public:
+    using Pool = ObjectPool<Element>;
+
+    // Allocates nothing.
     HashTable() = default;
-    explicit HashTable(const Hash& hash) : 
-        hash_(hash),
-        capacity_(kInitialCapacity),
-        distances_(allocate<Distance>(kInitialCapacity)),
-        entries_(allocate<Entry>(kInitialCapacity))
-    {
-        std::fill_n(distances_, capacity_, Distance{0});
-    }
 
-    void swap(HashTable& other) noexcept {
-        std::swap(hash_, other.hash_);
-        std::swap(size_, other.size_);
-        std::swap(capacity_, other.capacity_);
-        std::swap(distances_, other.distances_);
-        std::swap(entries_, other.entries_);
-    }
+    explicit HashTable(const Hash& hash) : HashTable(hash, kInitialCapacity) {}
 
-    HashTable(const Hash& hash, std::size_t capacity) : 
-        hash_(hash),
-        capacity_(capacity),
-        distances_(allocate<Distance>(capacity)),
-        entries_(allocate<Entry>(capacity))
-    {
-        std::fill_n(distances_, capacity_, Distance{0});
+    // `capacity` must be 0 or a power of two.
+    HashTable(const Hash& hash, std::size_t capacity) : hash_(hash) { allocate_slots(capacity); }
+
+    // Uses `pool`, which must outlive the table.
+    HashTable(Pool& pool, const Hash& hash, std::size_t capacity) : pool_(&pool), hash_(hash) {
+        allocate_slots(capacity);
     }
 
     ~HashTable() noexcept {
         clear();
-        if (entries_) deallocate<Entry>(entries_, capacity_);
-        if (distances_) deallocate<Distance>(distances_, capacity_);
+        if (slots_) deallocate<Slot>(slots_, capacity_);
     }
 
+    // Not copyable: nothing needs it, and tables that share a pool would have
+    // to copy elements into it.
+    HashTable(const HashTable&) = delete;
+    HashTable& operator=(const HashTable&) = delete;
 
-    // Deep copy: the two tables share nothing afterwards.
-    HashTable(const HashTable& other) :
-        HashTable(other.hash_, other.capacity_)
-    {
-        for (std::size_t index = 0; index < other.capacity_; ++index) {
-            if (!other.distances_[index]) continue;
-            const Entry& entry = other.entries_[index];
-            try_emplace_with_hash(entry.hash, entry.key, entry.value);
-        }
-    }
+    // Takes other's slots, and its pool, without touching any element. `other`
+    // is left empty, with capacity 0 and no pool, and can still be used.
+    HashTable(HashTable&& other) noexcept { swap(other); }
 
-    // Takes other's slots without copying elements. `other` is left empty, with
-    // capacity 0, and can still be used.
-    HashTable(HashTable&& other) noexcept {
-        swap(other);
-    }
-
-    HashTable& operator=(HashTable other) noexcept {
-        swap(other);
+    HashTable& operator=(HashTable&& other) noexcept {
+        HashTable tmp = std::move(other);
+        swap(tmp);
         return *this;
+    }
+
+    void swap(HashTable& other) noexcept {
+        std::swap(owned_pool_, other.owned_pool_);
+        std::swap(pool_, other.pool_);
+        std::swap(hash_, other.hash_);
+        std::swap(size_, other.size_);
+        std::swap(capacity_, other.capacity_);
+        std::swap(slots_, other.slots_);
     }
 
     std::size_t size() const { return size_; }
@@ -109,9 +119,9 @@ public:
 
     template <class Q>
     const V* find(const Q& key) const {
-        if (capacity_ == 0) return nullptr;
-        auto [found, index, distance] = find_impl(key);
-        return found ? &entries_[index].value : nullptr;
+        if (size_ == 0) return nullptr;
+        auto [found, index] = find_impl(key, get_hash(key));
+        return found ? &element_at(index).value : nullptr;
     }
 
     // If `key` is missing: inserts it with a value built from `args`, and returns
@@ -128,25 +138,24 @@ public:
     // Removes `key`. Returns whether it was there.
     template <class Q>
     bool erase(const Q& key) {
-        if (capacity_ == 0) {
+        if (size_ == 0) {
             return false;
         }
-        // TODO(phase 2)
-        auto [found, index, distance] = find_impl(key);
+        auto [found, index] = find_impl(key, get_hash(key));
         if (!found) {
             return false;
         }
-        erase_at(index);
+        pool_->release(slots_[index].element);
+        remove_slot_at(index);
         return true;
     }
 
     // Removes every element. Keeps the capacity.
     void clear() {
-        // TODO(phase 2)
         for (std::size_t i = 0; i < capacity_; ++i) {
-            if (distances_[i] > 0) {
-                std::destroy_at(entries_ + i);
-                distances_[i] = 0;
+            if (slots_[i].hash != kEmpty) {
+                pool_->release(slots_[i].element);
+                slots_[i].hash = kEmpty;
             }
         }
         size_ = 0;
@@ -155,22 +164,21 @@ public:
     // Makes room for `n` elements: inserting up to n of them causes no regrowth.
     // Never shrinks the table.
     void reserve(std::size_t n) {
-        n = std::bit_ceil((std::size_t)std::ceil(n / kMaxLoadFactor));
+        n = std::bit_ceil(static_cast<std::size_t>(std::ceil(n / kMaxLoadFactor)));
         if (n > capacity_) {
             rehash(n);
         }
     }
 
-    // Longest distance, in slots, between an element and its home entry (0 when
+    // Longest distance, in slots, between an element and its home slot (0 when
     // the table is empty). For tests and stats: Robin Hood keeps it short.
     std::size_t max_probe_distance() const {
-        // TODO(phase 2)
-        Distance distance = 0;
+        std::size_t ret = 0;
         for (std::size_t index = 0; index < capacity_; ++index) {
-            if (!distances_[index]) continue;
-            distance = std::max(distance, static_cast<Distance>(distances_[index] - 1));
+            if (slots_[index].hash == kEmpty) continue;
+            ret = std::max(ret, distance_at(index, slots_[index].hash));
         }
-        return distance;
+        return ret;
     }
 
     // -----------------------------------------------------------------------
@@ -184,55 +192,58 @@ public:
         return size() == capacity() || load_factor() > kMaxLoadFactor;
     }
 
-    std::size_t grown_capacity() const { 
-        return std::max(kInitialCapacity, capacity_ * 2); 
+    // The capacity the table grows to.
+    std::size_t grown_capacity() const {
+        return std::max(kInitialCapacity, capacity_ * 2);
     }
 
     // Whether slot `index` (less than capacity()) holds an element.
     bool occupied_at(std::size_t index) const {
-        return distances_[index] > 0;
+        return slots_[index].hash != kEmpty;
     }
 
     // Moves the element in slot `index` (which must hold one) into `other`,
-    // which must not hold its key yet, and removes it from this table with
-    // backward shift: afterwards, slot `index` may hold another element that
-    // slid back into it. Reuses the stored hash: Hash is not called.
+    // which must use the same pool, must not hold its key yet, and must have
+    // room for it without growing. Only the slot moves: the element stays where
+    // it is in the pool, and Hash is not called. Removes the slot from this
+    // table with backward shift: afterwards, slot `index` may hold another
+    // element that slid back into it.
     void move_entry_to(std::size_t index, HashTable& other) {
-        // TODO(phase 2)
-        if (distances_[index] == 0) {
-            return;
-        }
-        Entry& entry = entries_[index];
-        other.try_emplace_with_hash(entry.hash, std::move(entry.key), std::move(entry.value));
-        erase_at(index);
+        assert(occupied_at(index));
+        assert(other.pool_ == pool_);
+        assert(other.size_ < other.capacity_);
+        other.place(slots_[index]);
+        ++other.size_;
+        remove_slot_at(index);
     }
 
 private:
-    constexpr static std::size_t kInitialCapacity = 8;
-    constexpr static double kMaxLoadFactor = 0.75;
-    using Distance = std::uint16_t; // 0 for empty, otherwise distance + 1
+    using HashValue = std::uint32_t;
+    using Index = typename Pool::Index;
+
+    struct Slot {
+        HashValue hash;  // kEmpty: no element
+        Index element;   // the element's index in the pool, when hash != kEmpty
+    };
+    static_assert(sizeof(Slot) == 8);
+
+    static constexpr std::size_t kInitialCapacity = 8;
+    static constexpr double kMaxLoadFactor = 0.75;
+    static constexpr HashValue kEmpty = 0;
 
     // Arrays of at least this many bytes come straight from the OS (mmap), so
     // munmap gives them back as soon as the table regrows or is destroyed:
     // macOS malloc would keep them. Below it, mmap would cost two system calls
     // and a whole page (16 KiB on Apple M chips) per array, so small tables,
     // which are the many and the ones that regrow most often, use malloc.
-    constexpr static std::size_t kMmapThreshold = std::size_t{1} << 20;  // 1 MiB
+    static constexpr std::size_t kMmapThreshold = std::size_t{1} << 20;  // 1 MiB
 
-    void erase_at(std::size_t index) {
-        std::size_t next_index = increase_index(index);
-        while (distances_[next_index] > 1) { 
-            entries_[index] = std::move(entries_[next_index]);
-            distances_[index] = distances_[next_index] - 1;
-            index = next_index;
-            next_index = increase_index(next_index);
-        }
-        std::destroy_at(entries_ + index);
-        distances_[index] = 0;
-        --size_;
-    }
+    struct FindResult {
+        bool found;
+        std::size_t index;
+    };
 
-    template<typename T>
+    template <typename T>
     static T* allocate(std::size_t n) {
         std::size_t bytes = n * sizeof(T);
         if (bytes >= kMmapThreshold) {
@@ -244,7 +255,7 @@ private:
         }
     }
 
-    template<typename T>
+    template <typename T>
     static void deallocate(T* ptr, std::size_t n) {
         std::size_t bytes = n * sizeof(T);
         if (bytes >= kMmapThreshold) {
@@ -254,48 +265,46 @@ private:
         }
     }
 
-    static std::size_t mix(std::size_t h) noexcept {
+    // Sets capacity_ and slots_ to `capacity` empty slots (none for 0).
+    void allocate_slots(std::size_t capacity) {
+        assert(capacity == 0 || std::has_single_bit(capacity));
+        assert(capacity <= (std::size_t{1} << 32));
+        capacity_ = capacity;
+        slots_ = capacity ? allocate<Slot>(capacity) : nullptr;
+        std::uninitialized_fill_n(slots_, capacity, Slot{kEmpty, 0});
+    }
+
+    // The pool, created at the first insert into a table built without one.
+    Pool& pool() {
+        if (!pool_) {
+            owned_pool_ = std::make_unique<Pool>();
+            pool_ = owned_pool_.get();
+        }
+        return *pool_;
+    }
+
+    const Element& element_at(std::size_t index) const { return (*pool_)[slots_[index].element]; }
+    Element& element_at(std::size_t index) { return (*pool_)[slots_[index].element]; }
+
+    static HashValue mix(std::size_t h) noexcept {
         h ^= h >> 33;  h *= 0xff51afd7ed558ccdULL;
         h ^= h >> 33;  h *= 0xc4ceb9fe1a85ec53ULL;
         h ^= h >> 33;
-        return h;
+        HashValue ret = static_cast<HashValue>(h);
+        return ret != kEmpty ? ret : 1;
     }
 
-    template<typename Q>
-    std::size_t get_hash(const Q& key) const {
+    template <typename Q>
+    HashValue get_hash(const Q& key) const {
         return mix(hash_(key));
     }
-
-    struct Entry {
-        K key;
-        V value;
-        std::size_t hash;
-    };
-
-    struct FindResult {
-        bool found;
-        std::size_t index;
-        Distance distance;
-    };
 
     double load_factor() const noexcept {
         return 1.0 * size() / capacity();
     }
 
-    void rehash(std::size_t new_capacity) {
-        HashTable new_table(hash_, new_capacity);
-        for (std::size_t index = 0; index < capacity_; ++index) {
-            if (!distances_[index]) continue;
-            Entry& entry = entries_[index];
-            new_table.try_emplace_with_hash(entry.hash, std::move(entry.key), std::move(entry.value));
-        }
-        swap(new_table);
-    }    
-
-    template<typename Q>
-    FindResult find_impl(const Q& key) const {
-        std::size_t hash = get_hash(key);
-        return find_impl(key, hash);
+    std::size_t distance_at(std::size_t index, HashValue hash) const {
+        return (index - hash) & (capacity_ - 1);
     }
 
     std::size_t increase_index(std::size_t index) const noexcept {
@@ -303,70 +312,86 @@ private:
         return index;
     }
 
+    // Moves every slot into a new array of `new_capacity` slots. Elements stay
+    // where they are in the pool.
+    void rehash(std::size_t new_capacity) {
+        Slot* old_slots = slots_;
+        const std::size_t old_capacity = capacity_;
+        allocate_slots(new_capacity);
+        for (std::size_t index = 0; index < old_capacity; ++index) {
+            if (old_slots[index].hash != kEmpty) place(old_slots[index]);
+        }
+        if (old_slots) deallocate<Slot>(old_slots, old_capacity);
+    }
+
     template <class Q>
-    FindResult find_impl(const Q& key, std::size_t hash) const {
+    FindResult find_impl(const Q& key, HashValue hash) const {
         std::size_t index = hash & (capacity_ - 1);
-        Distance cur = 1;
-        while (distances_[index] >= cur) {
-            if (distances_[index] == cur && hash == entries_[index].hash && key == entries_[index].key) {
-                return {true, index, cur};
+        std::size_t cur = 0;
+        while (slots_[index].hash != kEmpty && distance_at(index, slots_[index].hash) >= cur) {
+            if (slots_[index].hash == hash && element_at(index).key == key) {
+                return {true, index};
             }
             index = increase_index(index);
             ++cur;
         }
-        return {false, index, cur};
+        return {false, index};
+    }
+
+    // Puts `slot`, whose key isn't in the table, in its place by Robin Hood
+    // insertion. There must be a free slot. Doesn't change size_.
+    void place(Slot slot) {
+        place_from(slot, slot.hash & (capacity_ - 1), 0);
+    }
+
+    // Robin Hood insertion of `slot`, which is `cur` slots from its home at
+    // slot `index`, onwards.
+    void place_from(Slot slot, std::size_t index, std::size_t cur) {
+        while (slots_[index].hash != kEmpty) {
+            const std::size_t distance = distance_at(index, slots_[index].hash);
+            if (cur > distance) {
+                std::swap(slot, slots_[index]);
+                cur = distance;
+            }
+            index = increase_index(index);
+            ++cur;
+        }
+        slots_[index] = slot;
+    }
+
+    // Backward shift from slot `index`, whose element has been released or
+    // handed to another table.
+    void remove_slot_at(std::size_t index) {
+        std::size_t next_index = increase_index(index);
+        while (slots_[next_index].hash != kEmpty && distance_at(next_index, slots_[next_index].hash) != 0) {
+            slots_[index] = slots_[next_index];
+            index = next_index;
+            next_index = increase_index(next_index);
+        }
+        slots_[index].hash = kEmpty;
+        --size_;
     }
 
     template <class Q, class... Args>
-    std::pair<V*, bool> try_emplace_with_hash(std::size_t hash, Q&& key, Args&&... args) {
-        // TODO(phase 2)
-        std::size_t index = hash & (capacity_ - 1);
-        Distance cur = 1;
-        std::optional<Entry> entry;
-        V* ret = nullptr;
-        while (distances_[index]) {
-            if (distances_[index] == cur && hash == entries_[index].hash && key == entries_[index].key) {
-                return std::make_pair(&entries_[index].value, false);
-            }
-            if (cur > distances_[index]) {
-                std::swap(cur, distances_[index]);
-                if (!entry) {
-                    entry = Entry(
-                        K(std::forward<Q>(key)),
-                        V(std::forward<Args>(args)...),
-                        hash
-                    );
-                    std::swap(*entry, entries_[index]);
-                    ret = &entries_[index].value;
-                } else {
-                    std::swap(*entry, entries_[index]);
-                }
-            }
-            index = increase_index(index);
-            ++cur;
-        } 
-        if (!entry) {
-            entry = Entry(
-                K(std::forward<Q>(key)),
-                V(std::forward<Args>(args)...),
-                hash
-            );
+    std::pair<V*, bool> try_emplace_with_hash(HashValue hash, Q&& key, Args&&... args) {
+        const auto [found, index] = find_impl(key, hash);
+        if (found) {
+            return {&element_at(index).value, false};
         }
-        std::construct_at(entries_ + index, std::move(*entry));
-        distances_[index] = cur;
+        // Not found: find_impl stopped where `key` belongs (an empty slot, or the
+        // first element closer to its home than `key` would be).
+        const Index element = pool().allocate(std::in_place, std::forward<Q>(key), std::forward<Args>(args)...);
+        place_from(Slot{hash, element}, index, distance_at(index, hash));
         ++size_;
-        if (ret == nullptr) {
-            ret = &entries_[index].value;
-        }
-        return std::make_pair(ret, true);
+        return {&(*pool_)[element].value, true};
     }
-    
+
+    std::unique_ptr<Pool> owned_pool_;  // set only when the table created its own pool
+    Pool* pool_ = nullptr;
     Hash hash_{};
     std::size_t size_ = 0;
     std::size_t capacity_ = 0;
-
-    Distance* distances_ = nullptr; 
-    Entry* entries_ = nullptr;
+    Slot* slots_ = nullptr;
 };
 
 }  // namespace myredis

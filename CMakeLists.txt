@@ -75,6 +75,7 @@ if(MYREDIS_BUILD_TESTS)
     tests/test_store.cpp
     tests/test_hash_table.cpp
     tests/test_incremental_hash_table.cpp
+    tests/test_object_pool.cpp
     tests/test_server_smoke.cpp
   )
   target_link_libraries(myredis_tests PRIVATE myredis_core GTest::gtest_main)

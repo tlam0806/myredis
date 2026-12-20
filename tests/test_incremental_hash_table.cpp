@@ -165,8 +165,10 @@ namespace {
 // and checks after every move that both tables still find all their keys.
 template <class H>
 void drain_slot_by_slot(H hash, int n) {
-    HashTable<int, int, H> from(hash);
-    HashTable<int, int, H> to(hash);
+    // A migration's two tables share one pool: only slots move between them.
+    typename HashTable<int, int, H>::Pool pool;
+    HashTable<int, int, H> from(pool, hash, 0);
+    HashTable<int, int, H> to(pool, hash, 0);
     for (int k = 0; k < n; ++k) from.try_emplace(k, -k);
     to.reserve(static_cast<std::size_t>(n));
 

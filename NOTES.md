@@ -936,3 +936,135 @@ Memory of `Store` alone (`myredis_bench_memory`): 133.2 MiB (plain) vs
   a burst of new keys keeps both tables allocated, 1.5× the table's memory, for
   as long as the GETs go on.
 - Memory is still 1.85× Redis's at 1M keys.
+
+## 2026-12-20: Phase 2, elements move into an object pool: half the memory at 1M keys
+
+**Problem:** with 1M keys myredis used 135.5 MB against 73.1 MB for Redis
+(1.85×). Every slot of the table held a whole 64-byte element, so the empty
+quarter of the slots, and the second table during a migration, cost as much
+as full slots. A migration also moved whole elements between the tables.
+
+**Change:** two steps.
+1. The slot stores a 32-bit hash instead of a distance. The distance from the
+   home slot is computed from it, `(index - hash) & (capacity - 1)`, and a key
+   whose hash is 0 is stored as 1, because 0 marks an empty slot. The hash is
+   compared before the key, so a probe calls `==` only on a likely match.
+2. Keys and values live in an `ObjectPool` (`src/store/object_pool.hpp`), and a
+   slot is 8 bytes: the hash and the element's 32-bit index in the pool.
+   - The pool keeps objects in chunks of 65,536 slots. Growing adds a chunk,
+     and objects never move. A released slot goes on a free list threaded
+     through the free slots themselves (a union of `T` and the next index), so
+     the pool keeps no separate bookkeeping per slot.
+   - Chunks of 64 KiB or more come from `mmap` and go back with `munmap`, like
+     the table's large arrays (Store's chunks are 3.5 MiB).
+   - `IncrementalHashTable` owns one pool and gives it to both of its tables:
+     a migration step now moves an 8-byte slot, and the element stays put.
+     Growing a plain table also moves only slots, and doesn't rehash any key.
+   - Pointers returned by `find` and `try_emplace` now stay valid until that
+     element is erased, even across a migration.
+   - `HashTable` is no longer copyable: tables can share a pool, and nothing
+     needed a copy.
+   - 15 new tests in `tests/test_object_pool.cpp` (171 in all), checked
+     against 16 deliberately broken copies of the pool.
+
+**Results:**
+
+Machine: Apple M4, 10 cores, macOS 26.5.1. Redis 8.12.2, persistence off. 50
+clients, 3-byte values, median of 5 rounds alternating between the servers.
+"Before" is the previous entry.
+
+```sh
+scripts/bench.py   # about 10 minutes
+```
+
+*Memory* (RSS after loading the keys):
+
+| Keys | myredis before | **myredis now** | Redis |
+|---|---|---|---|
+| 100K | 19.2 MB | **10.6 MB** | 14.9 MB |
+| 1M | 135.5 MB | **72.0 MB** | 73.0 MB |
+| growth run, at the end (about 2.96M keys) | 266.6 MB | **193.1 MB** | 221.9 MB |
+
+*Growth run* (fresh empty server, 3M SETs, almost all new keys):
+
+| Server | requests/s | p99 (ms) | max (ms), median | max (ms), min–max |
+|---|---|---|---|---|
+| myredis before | 606K | 1.81 | 3.6 | 3.4–4.0 |
+| **myredis now** | 543K | 1.63 | 3.0 | 2.7–4.9 |
+| Redis | 533K | 2.11 | 3.5 | 3.3–3.6 |
+
+*Steady state:*
+
+| Keys | Pipeline | Command | myredis req/s before | myredis req/s now | Redis req/s | myredis p99 (ms) | Redis p99 (ms) | myredis max (ms) | Redis max (ms) |
+|---|---|---|---|---|---|---|---|---|---|
+| 100K | 1 | SET | 41.1K | 39.6K | 40.1K | 1.74 | 1.77 | 2.75 | 3.30 |
+| 100K | 1 | GET | 40.6K | 39.4K | 38.8K | 1.74 | 1.71 | 9.36 | 2.81 |
+| 100K | 16 | SET | 634K | 598K | 583K | 1.57 | 1.91 | 2.47 | 2.61 |
+| 100K | 16 | GET | 634K | 595K | 596K | 1.67 | 1.60 | 6.50 | 2.45 |
+| 100K | 100 | SET | 3.02M | 2.90M | 1.68M | 3.42 | 3.91 | 4.75 | 5.46 |
+| 100K | 100 | GET | 3.18M | 3.06M | 2.16M | 3.25 | 3.03 | 4.57 | 4.28 |
+| 1M | 100 | SET | 2.55M | 2.23M | 1.62M | 4.39 | 3.85 | 4.91 | 4.98 |
+| 1M | 100 | GET | 2.64M | 2.33M | 2.03M | 4.17 | 3.11 | 4.83 | 3.92 |
+
+CPU running server code per request (ns), pipeline 100, before → now (Redis):
+100K SET 154 → 163 (429), 100K GET 136 → 144 (294), 1M SET 220 → 280 (452),
+1M GET 206 → 264 (321).
+
+This run used the pool with 512 KiB-and-up chunks from `new`, before the
+`mmap` change; a rerun of the scratch programs below found no difference
+in speed or memory between the two.
+
+*`Store` alone* (scratch programs, `-O2`, 2M random keys for the speed rows):
+
+| | before | now |
+|---|---|---|
+| memory with 1M keys (in the middle of a migration) | 199.3 MiB | **78.6 MiB** |
+| memory with 1.4M keys | 133.2 MiB | **92.0 MiB** |
+| GET hit, no migration under way | 46–49 ns | 61–67 ns |
+| GET hit, during a migration | 72–77 ns | 113–122 ns |
+| SET on an existing key, no migration under way | 65–66 ns | 86–90 ns |
+| insert p99.99 | 6.5 µs | 1.0–1.3 µs |
+| slowest SET up to 2M keys | 1.3–1.5 ms (ends a migration, at 1,398,101 keys) | 1.6–1.8 ms (starts a migration, at 1,572,865 keys) |
+
+Step 1 alone (hash instead of distance, elements still in the slots) cost
+2 ns per GET (46.4 → 48.4 ns) and saved 8% of `Store`'s memory (133.2 →
+122.0 MiB at 1.4M keys). A 64-bit hash was worse: GET during a migration
+101–105 ns, because the slot array no longer fit in the 16 MiB L2 cache.
+
+**Observations**
+- myredis now uses no more memory than Redis: the same at 1M keys, 29% less
+  at 100K keys and 13% less at the end of the growth run.
+- Every GET hit now makes two dependent memory accesses, the slot and then
+  the element in the pool. Inside `Store` that costs 15–20 ns per GET without
+  a migration and about 40 ns during one. Through the network it shows only at
+  1M keys: 12–13% fewer requests/s, 58 ns more CPU per GET. At 100K keys the
+  pool fits in cache and throughput fell by 4%.
+- Part of the drop is noise between occasions: Redis itself was 2–10% slower
+  in this run than in the previous entry.
+- myredis is still faster than Redis at pipeline 100 with 1M keys: 15% on
+  GET and 38% on SET (it was 26% and 55%).
+- Moving 8 bytes per migration step instead of 64 brought the insert tail down
+  (p99.99 6.5 → 1.0–1.3 µs), and the growth run's max latency is now below
+  Redis's.
+- The slowest SET is no longer the end of a migration but its start, which
+  allocates the new slot array (32 MiB at 2^22 slots). It got slower than the
+  start was before (0.4–0.5 ms), though the array is 4× smaller.
+
+**Lessons:**
+- Indirection trades latency for memory: one more dependent load per lookup,
+  and in return the empty slots and the second table cost 8 bytes each instead
+  of 64.
+- Keep what a probe reads small: the probe loop reads only the 8-byte slots,
+  so the array stays in cache longer, and the element is read once, at the end.
+- Measure memory where the OS counts it, and under ASan too: ASan's quarantine
+  kept the pool's freed chunks until they came from `mmap`.
+
+**Next steps (problems to solve):**
+- A GET hit now waits on two cache misses in a row, slot then element. At 1M
+  keys that costs 12–13% of throughput.
+- The SET that starts a migration takes 1.6–1.8 ms at 1.57M keys, more than it
+  did with a 4× larger array. Not explained.
+- The pool never gives chunks back: after deleting most keys, their chunks stay
+  allocated, with the free slots scattered through them.
+- The pool's 32-bit index caps it at 2^32 objects, and nothing checks for that
+  limit yet.

@@ -395,39 +395,10 @@ TEST(HashTable, WorksWithMoveOnlyValues) {
     }
 }
 
-TEST(HashTable, CopiesAreDeepAndIndependent) {
-    Tracked::live = 0;
-    {
-        TrackedTable a;
-        for (int k = 0; k < 100; ++k) a.try_emplace(Tracked(k), k);
-
-        TrackedTable b(a);
-        EXPECT_EQ(b.size(), 100u);
-        EXPECT_EQ(Tracked::live, 4 * 100);
-
-        ASSERT_NE(a.find(Tracked(1)), nullptr);
-        a.find(Tracked(1))->v = -1;
-        a.erase(Tracked(2));
-        ASSERT_NE(b.find(Tracked(1)), nullptr);
-        EXPECT_EQ(b.find(Tracked(1))->v, 1) << "changing a must not change b";
-        EXPECT_NE(b.find(Tracked(2)), nullptr);
-
-        TrackedTable c;
-        c.try_emplace(Tracked(500), 5);
-        c = b;
-        EXPECT_EQ(c.size(), 100u);
-        EXPECT_EQ(c.find(Tracked(500)), nullptr) << "assignment replaces the old contents";
-
-        const TrackedTable& alias = c;
-        c = alias;  // assigning a table to itself
-        EXPECT_EQ(c.size(), 100u);
-        ASSERT_NE(c.find(Tracked(3)), nullptr);
-        EXPECT_EQ(c.find(Tracked(3))->v, 3);
-
-        EXPECT_EQ(Tracked::live, 2 * (99 + 100 + 100));
-    }
-    EXPECT_EQ(Tracked::live, 0);
-}
+// Not copyable: tables can share a pool, so a copy would have to decide where
+// its elements go, and nothing needs one.
+static_assert(!std::is_copy_constructible_v<HashTable<int, int>>);
+static_assert(!std::is_copy_assignable_v<HashTable<int, int>>);
 
 TEST(HashTable, MoveTakesTheSlotsAndLeavesAnEmptyTable) {
     static_assert(std::is_nothrow_move_constructible_v<HashTable<std::string, std::string>>);
@@ -460,13 +431,11 @@ TEST(HashTable, MoveTakesTheSlotsAndLeavesAnEmptyTable) {
     EXPECT_EQ(Tracked::live, 0);
 }
 
-TEST(HashTable, CopiesAndMovesKeepTheHashFunction) {
+TEST(HashTable, MovesKeepTheHashFunction) {
     HashTable<int, int, ConstantHash> a(ConstantHash{12345});
     for (int k = 0; k < 50; ++k) a.try_emplace(k, k);
-    HashTable<int, int, ConstantHash> b(a);
     HashTable<int, int, ConstantHash> c(std::move(a));
     for (int k = 0; k < 50; ++k) {
-        ASSERT_NE(b.find(k), nullptr) << "copy, key " << k;
         ASSERT_NE(c.find(k), nullptr) << "move, key " << k;
     }
 }
@@ -498,8 +467,8 @@ std::size_t os_memory_bytes() {
 }  // namespace
 
 // The same operations as the tests above, on a table large enough to use the
-// big-table allocation path: 600,000 elements of 16 bytes need 2^20 slots,
-// so 16 MiB of entries and 2 MiB of distances.
+// big-table allocation path: 600,000 elements need 2^20 slots of 8 bytes, so
+// 8 MiB of slots, and 10 chunks of the pool.
 TEST(HashTable, LargeTablesWorkLikeSmallOnes) {
     constexpr int kKeys = 600'000;
     Tracked::live = 0;
@@ -513,15 +482,10 @@ TEST(HashTable, LargeTablesWorkLikeSmallOnes) {
         const int left = kKeys - (kKeys + 2) / 3;
         EXPECT_EQ(a.size(), static_cast<std::size_t>(left));
 
-        TrackedTable b(a);  // a deep copy of a large table
-        EXPECT_EQ(Tracked::live, 2 * 2 * left);
-
-        TrackedTable c(std::move(b));  // takes b's arrays
-        EXPECT_EQ(b.size(), 0u);       // NOLINT(bugprone-use-after-move)
-        EXPECT_EQ(b.capacity(), 0u);
-
-        a.clear();
-        EXPECT_EQ(Tracked::live, 2 * left) << "only c's elements are left";
+        TrackedTable c(std::move(a));  // takes a's slots and pool
+        EXPECT_EQ(a.size(), 0u);       // NOLINT(bugprone-use-after-move)
+        EXPECT_EQ(a.capacity(), 0u);
+        EXPECT_EQ(Tracked::live, 2 * left) << "a move must not copy or destroy elements";
 
         for (int k = 0; k < kKeys; ++k) {
             const Tracked* v = c.find(Tracked(k));
@@ -537,8 +501,9 @@ TEST(HashTable, LargeTablesWorkLikeSmallOnes) {
 }
 
 // When a large table grows or is destroyed, the memory of its arrays must go
-// back to the OS, not stay inside malloc. 1,000,000 keys of 16 bytes end in
-// 2^21 slots (36 MiB), after 18 regrowths that each free the previous arrays.
+// back to the OS, not stay inside malloc. 1,000,000 keys end in 2^21 slots of
+// 8 bytes (16 MiB), after 18 regrowths that each free the previous array, plus
+// 16 chunks of the pool (8 MiB of 8-byte elements).
 //
 // macOS malloc keeps large freed blocks for later, and so does ASan (its
 // quarantine), so this fails until the big arrays come from mmap and go back
@@ -550,7 +515,7 @@ TEST(HashTable, GivesTheMemoryOfLargeTablesBackToTheOs) {
         HashTable<int, int> t;
         for (int k = 0; k < 1'000'000; ++k) t.try_emplace(k, k);
         const std::size_t grown = os_memory_bytes();
-        ASSERT_GT(grown, before + 24 * kMiB) << "the test needs a table that really uses memory";
+        ASSERT_GT(grown, before + 20 * kMiB) << "the test needs a table that really uses memory";
     }
     const std::size_t after = os_memory_bytes();
     EXPECT_LT(after, before + 8 * kMiB)

@@ -178,6 +178,8 @@ constexpr CommandSpec kCommands[] = {
     {"TTL", 2, 2, cmd_ttl}
 };
 
+} // end of namespace
+
 void execute(const Args& args, std::string& out, Store& store) {
     assert(args.size());
     std::string_view cmd = args[0];
@@ -194,8 +196,6 @@ void execute(const Args& args, std::string& out, Store& store) {
     out += "-ERR unknown command\r\n";
 }
 
-} // end of namespace 
-
 bool handle_input(std::string& in, std::string& out, Store& store) {
     std::string_view buf = in;
     while (buf.size()) {
@@ -211,6 +211,36 @@ bool handle_input(std::string& in, std::string& out, Store& store) {
         execute(args, out, store);
         buf = rest;
     }
+    in.erase(0, in.size() - buf.size());
+    return true;
+}
+
+
+
+bool InputHandler::handle(std::string& in, std::string& out, Store& store) {
+    // TODO(phase 2): parse every complete command into commands_, then
+    // batch_.run(commands_, out, store).
+    auto run_all_commands = [this, &out, &store] () {
+        batch_.run(commands_, out, store);
+        commands_.clear();
+    };
+
+    std::string_view buf = in;
+    while (buf.size()) {
+        resp::ParseResult parse_result = resp::parse_command(buf);
+        if (auto* error = std::get_if<resp::ProtocolError>(&parse_result)) {
+            run_all_commands();
+            out += "-ERR " + std::string(error->reason) + "\r\n";
+            return false;
+        }
+        if (std::holds_alternative<resp::Incomplete>(parse_result)) {
+            break;
+        }
+        auto& [args, rest] = std::get<resp::Command>(parse_result);
+        commands_.push_back(std::move(args));
+        buf = rest;
+    }
+    run_all_commands();
     in.erase(0, in.size() - buf.size());
     return true;
 }

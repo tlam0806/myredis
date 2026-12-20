@@ -38,6 +38,7 @@ add_library(myredis_core
   src/protocol/resp.cpp
   src/server/server.cpp
   src/server/handler.cpp
+  src/server/command_batch.cpp
   src/store/store.cpp
 )
 # The readiness backend is picked at compile time: one implementation per OS,
@@ -72,6 +73,7 @@ if(MYREDIS_BUILD_TESTS)
     tests/test_poller.cpp
     tests/test_resp.cpp
     tests/test_handler.cpp
+    tests/test_command_batch.cpp
     tests/test_store.cpp
     tests/test_hash_table.cpp
     tests/test_incremental_hash_table.cpp

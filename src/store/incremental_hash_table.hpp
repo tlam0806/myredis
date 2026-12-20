@@ -162,6 +162,41 @@ public:
         free_old();
     }
 
+    // Prefetching, as in HashTable (see there). During a migration a key can be
+    // in either table.
+    using HashValue = typename HashTable<K, V, Hash>::HashValue;
+
+    template <class Q>
+    HashValue hash_of(const Q& key) const {
+        return table_.hash_of(key);  // both tables use the same Hash
+    }
+
+    void prefetch_slot(HashValue hash) const {
+        if (!migrating()) { 
+            table_.prefetch_slot(hash);
+        } else {
+            std::size_t index = hash % old_.capacity();
+            if (index >= cursor_) { // the element is still in the old table
+                old_.prefetch_slot(hash);
+            } else {
+                table_.prefetch_slot(hash);
+            }
+        }
+    }
+
+    void prefetch_element(HashValue hash) const {
+        if (!migrating()) { 
+            table_.prefetch_element(hash);
+        } else {
+            std::size_t index = hash % old_.capacity();
+            if (index >= cursor_) { // the element is still in the old table
+                old_.prefetch_element(hash);
+            } else {
+                table_.prefetch_element(hash);
+            }
+        }
+    }
+
     // Does up to `steps` steps of the migration under way, if any: for the event
     // loop, when the server is idle. Returns whether a migration is still under
     // way afterwards.

@@ -4,14 +4,15 @@
 Usage (from the project root):
 
     cmake --preset release && cmake --build --preset release
-    scripts/bench.py                    # full: 5 rounds, about 8 minutes
+    scripts/bench.py                    # full: 5 rounds, about 10 minutes
     scripts/bench.py --quick            # 1 round, fewer requests: only for a quick try
     scripts/bench.py --servers myredis  # measure myredis only, e.g. before/after a change
 
 The script starts both servers on their own ports (16380 and 16379, so it
 doesn't touch servers already running), loads keys, measures, then stops the
-servers. Results are printed as markdown tables to paste into NOTES.md;
-progress goes to stderr.
+servers. Then comes the growth run: each round starts a fresh, empty server and
+SETs new keys into it, so the hash table grows during the measurement. Results
+are printed as markdown tables to paste into NOTES.md; progress goes to stderr.
 
 How it measures:
   - Each round measures each server once, swapping the order between rounds,
@@ -25,6 +26,10 @@ How it measures:
   - When the pipeline is large but the server uses less than about 90% of a
     core, the client (redis-benchmark) is the bottleneck: that number doesn't
     measure the server.
+  - "max" is the slowest request of the measurement. It catches rare pauses that
+    p99 hides, such as a hash table growing all at once: one pause per doubling
+    is far fewer than 1% of the requests. It is also noisy, since one hiccup of
+    the machine is enough to set it, hence the min–max over the rounds.
 """
 
 import argparse
@@ -51,6 +56,12 @@ CONFIGS = [
     (1_000_000, 100, 8_000_000),
 ]
 TESTS = ("set", "get")
+# Growth run: SETs on random keys out of a huge key space, so almost every SET
+# adds a new key (3M requests give about 2.96M distinct keys). myredis's table
+# doubles at 0.75 load, the last time at about 1.57M keys.
+GROWTH_REQUESTS = 3_000_000
+GROWTH_KEYSPACE = 100_000_000
+GROWTH_PIPELINE = 16
 CLIENTS = 50
 PORTS = {"myredis": 16380, "redis": 16379}
 
@@ -128,7 +139,7 @@ def rss_mb(pid):
 # ---------------------------------------------------------------------------
 
 def redis_benchmark(port, test, requests, pipeline, keys):
-    """One redis-benchmark run. Returns (requests/s, p50 ms, p99 ms)."""
+    """One redis-benchmark run. Returns (requests/s, p50 ms, p99 ms, max ms)."""
     cmd = ["redis-benchmark", "-p", str(port), "-t", test, "-n", str(requests),
            "-P", str(pipeline), "-r", str(keys), "-c", str(CLIENTS), "--csv"]
     out = subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=True).stdout
@@ -137,7 +148,8 @@ def redis_benchmark(port, test, requests, pipeline, keys):
     if header is not None:
         for row in csv.DictReader(lines[header:]):
             if row["test"] == test.upper():
-                return float(row["rps"]), float(row["p50_latency_ms"]), float(row["p99_latency_ms"])
+                return (float(row["rps"]), float(row["p50_latency_ms"]),
+                        float(row["p99_latency_ms"]), float(row["max_latency_ms"]))
     die(f"could not read redis-benchmark's output:\n{out}")
 
 
@@ -148,17 +160,51 @@ def fill(port, keys):
 
 def measure(pid, port, test, requests, pipeline, keys):
     user0, sys0 = cpu_seconds(pid)
-    rps, p50, p99 = redis_benchmark(port, test, requests, pipeline, keys)
+    rps, p50, p99, max_ms = redis_benchmark(port, test, requests, pipeline, keys)
     user1, sys1 = cpu_seconds(pid)
     seconds = requests / rps
     return {
         "rps": rps,
         "p50": p50,
         "p99": p99,
+        "max": max_ms,
         "user_ns": (user1 - user0) / requests * 1e9,
         "kernel_ns": (sys1 - sys0) / requests * 1e9,
         "cpu_pct": ((user1 - user0) + (sys1 - sys0)) / seconds * 100,
     }
+
+
+def start_server(name, command):
+    proc = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    wait_until_ready(name, proc, PORTS[name])
+    return proc
+
+
+def stop_servers(procs):
+    for proc in procs.values():
+        proc.terminate()
+    for proc in procs.values():
+        proc.wait()
+
+
+def growth_runs(commands, names, rounds, scale):
+    """Each round: a fresh empty server per name, SET new keys, measure, stop it."""
+    results = {}  # server -> list of results, one per round
+    requests = GROWTH_REQUESTS // scale
+    for r in range(rounds):
+        order = names if r % 2 == 0 else names[::-1]
+        for name in order:
+            procs = {name: start_server(name, commands[name])}
+            try:
+                m = measure(procs[name].pid, PORTS[name], "set", requests, GROWTH_PIPELINE,
+                            GROWTH_KEYSPACE)
+                m["rss"] = rss_mb(procs[name].pid)
+            finally:
+                stop_servers(procs)
+            results.setdefault(name, []).append(m)
+            log(f"[growth {r + 1}/{rounds}] {name}: {human(m['rps'])} requests/s, "
+                f"max {m['max']:.1f} ms")
+    return results
 
 
 def run_all(procs, names, rounds, scale):
@@ -215,8 +261,8 @@ def report(results, memory, names, rounds):
     print(f"{CLIENTS} clients, 3-byte values. Each cell is the median of {rounds} rounds.\n")
 
     print("| Keys | Pipeline | Command | Server | requests/s | min–max | p50 (ms) | p99 (ms) "
-          "| CPU code (ns/req) | CPU kernel (ns/req) | server CPU |")
-    print("|---|---|---|---|---|---|---|---|---|---|---|")
+          "| max (ms) | CPU code (ns/req) | CPU kernel (ns/req) | server CPU |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|")
     client_bound = []
     for (keys, pipeline, test, name), runs in results.items():
         def med(field):
@@ -224,7 +270,8 @@ def report(results, memory, names, rounds):
         rps = [run["rps"] for run in runs]
         print(f"| {human(keys)} | {pipeline} | {test.upper()} | {name} | {human(med('rps'))} "
               f"| {human(min(rps))}–{human(max(rps))} | {med('p50'):.2f} | {med('p99'):.2f} "
-              f"| {med('user_ns'):.0f} | {med('kernel_ns'):.0f} | {med('cpu_pct'):.0f}% |")
+              f"| {med('max'):.2f} | {med('user_ns'):.0f} | {med('kernel_ns'):.0f} "
+              f"| {med('cpu_pct'):.0f}% |")
         if pipeline > 1 and med("cpu_pct") < 90:
             client_bound.append(f"{name}, {human(keys)} keys, pipeline {pipeline}, {test.upper()}")
 
@@ -238,6 +285,22 @@ def report(results, memory, names, rounds):
         print("\nThe server used less than 90% of a core, so the client may be the bottleneck:")
         for line in client_bound:
             print(f"- {line}")
+
+
+def report_growth(growth, names, rounds, scale):
+    requests = GROWTH_REQUESTS // scale
+    print(f"\nGrowth run: a fresh empty server, {human(requests)} SETs on random keys out of "
+          f"{human(GROWTH_KEYSPACE)} (almost all new), pipeline {GROWTH_PIPELINE}. "
+          f"Median of {rounds} rounds:\n")
+    print("| Server | requests/s | p99 (ms) | max (ms) | max min–max | RSS at the end (MB) |")
+    print("|---|---|---|---|---|---|")
+    for name in names:
+        runs = growth[name]
+        def med(field):
+            return statistics.median(run[field] for run in runs)
+        maxes = [run["max"] for run in runs]
+        print(f"| {name} | {human(med('rps'))} | {med('p99'):.2f} | {med('max'):.1f} "
+              f"| {min(maxes):.1f}–{max(maxes):.1f} | {med('rss'):.1f} |")
 
 
 def main():
@@ -276,19 +339,18 @@ def main():
         procs = {}
         try:
             for name in names:
-                procs[name] = subprocess.Popen(commands[name], stdout=subprocess.DEVNULL,
-                                               stderr=subprocess.DEVNULL)
-                wait_until_ready(name, procs[name], PORTS[name])
+                procs[name] = start_server(name, commands[name])
             results, memory = run_all(procs, names, rounds, scale)
+            stop_servers(procs)
+            procs = {}
+            growth = growth_runs(commands, names, rounds, scale)
         except KeyboardInterrupt:
             die("stopped before the end")
         finally:
-            for proc in procs.values():
-                proc.terminate()
-            for proc in procs.values():
-                proc.wait()
+            stop_servers(procs)
 
     report(results, memory, names, rounds)
+    report_growth(growth, names, rounds, scale)
 
 
 if __name__ == "__main__":

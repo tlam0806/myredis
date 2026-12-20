@@ -797,3 +797,142 @@ Memory (RSS) after loading: 100K keys 19.2 vs 14.9 MB, 1M keys **134.9 vs
   1.75C steps, and the new table (2C slots) takes about 0.75C inserts before it
   would have to grow itself, so 1.75 / 0.75 = 2.33, rounded up to 3 steps per
   insert.
+
+## 2026-12-20: Phase 2, incremental rehash: the doubling pause goes from 38 ms to 3.6 ms
+
+**Problem:** when the table doubled, one SET moved every element into the new
+table while the single-threaded server answered nobody. The growth run of the
+previous entry measured a max latency of 38.0 ms against 3.7 ms for Redis, and
+the pause doubles with the table.
+
+**Change:** `IncrementalHashTable` (`src/store/incremental_hash_table.hpp`)
+wraps two `HashTable`s, and `Store` now uses it.
+- When the table would grow, it starts a *migration* instead: the current
+  table becomes the old table, and a new one with twice the slots takes every
+  new key. The old table only shrinks. `find` and `erase` look in both tables.
+- A cursor walks the old table from slot 0. One step either moves the element
+  at the cursor into the new table, reusing its stored hash, or, if the slot is
+  empty, advances the cursor. After a move the cursor stays put: backward-shift
+  erase may slide another element into that slot.
+- Each `try_emplace` of a key that isn't in the old table first does 3 steps
+  (why 3: see the previous entry). When the old table is empty, it is freed.
+- An overwrite of an existing key at the threshold doesn't start a migration.
+- `migrate(steps)` is public, so the event loop can do steps while idle
+  later. Nothing calls it yet.
+- `HashTable` got the hooks the wrapper needs: `would_grow`, `grown_capacity`,
+  `occupied_at`, `move_entry_to`, and a public `swap`.
+- 18 new tests in `tests/test_incremental_hash_table.cpp` (157 in all), checked
+  against 19 deliberately broken copies.
+
+**Results:**
+
+Machine: Apple M4, 10 cores, macOS 26.5.1. Redis 8.12.2, persistence off. 50
+clients, 3-byte values, median of 5 rounds alternating between the servers.
+
+```sh
+scripts/bench.py   # about 10 minutes
+```
+
+*Growth run* (fresh empty server, 3M SETs, almost all new keys):
+
+| Server | requests/s | p99 (ms) | max (ms), median | max (ms), min–max | RSS at the end |
+|---|---|---|---|---|---|
+| myredis before | 592K | 1.79 | 38.0 | 37.3–59.5 | 266.6 MB |
+| **myredis now** | 606K | 1.81 | **3.6** | 3.4–4.0 | 266.6 MB |
+| Redis | 589K | 2.01 | 3.3 | 3.1–3.6 | 221.9 MB |
+
+*Steady state* (keys loaded before measuring, so no migration happens during
+the measurement):
+
+| Keys | Pipeline | Command | myredis req/s before | myredis req/s now | Redis req/s | myredis p99 (ms) | Redis p99 (ms) | myredis max (ms) | Redis max (ms) |
+|---|---|---|---|---|---|---|---|---|---|
+| 100K | 1 | SET | 40.8K | 41.1K | 41.2K | 1.57 | 1.60 | 2.16 | 3.12 |
+| 100K | 1 | GET | 40.1K | 40.6K | 40.6K | 1.59 | 1.54 | 2.29 | 2.63 |
+| 100K | 16 | SET | 631K | 634K | 625K | 1.59 | 1.74 | 2.23 | 2.33 |
+| 100K | 16 | GET | 631K | 634K | 624K | 1.61 | 1.62 | 2.25 | 2.27 |
+| 100K | 100 | SET | 2.86M | 3.02M | 1.74M | 3.28 | 3.61 | 4.04 | 4.83 |
+| 100K | 100 | GET | 3.01M | 3.18M | 2.23M | 3.10 | 2.85 | 4.02 | 3.92 |
+| 1M | 100 | SET | 2.51M | 2.55M | 1.65M | 3.86 | 3.77 | 4.33 | 4.95 |
+| 1M | 100 | GET | 2.59M | 2.64M | 2.09M | 3.70 | 3.04 | 4.09 | 4.07 |
+
+CPU running server code per request (ns), pipeline 100, myredis now vs
+Redis: 100K SET 154 vs 414, 100K GET 136 vs 285, 1M SET 220 vs 445, 1M GET 206
+vs 314.
+
+Memory (RSS) after loading: 100K keys 19.2 vs 14.8 MB, 1M keys 135.5 vs
+73.1 MB (before: 19.2 and 134.9 MB).
+
+*The pause itself*, without the network: a scratch program timed every
+`Store::set` while loading keys into one `Store` (`-O2`, 3 runs each):
+
+| | plain table (before) | incremental (now) |
+|---|---|---|
+| a typical SET (median) | 0.042 µs | 0.084 µs |
+| SET p99.99 | 1.2–1.6 µs | 6.3–6.6 µs |
+| slowest SET up to 2M keys | **33.4–46.6 ms** (the doubling at 1,572,865 keys) | **1.3–1.5 ms** (the end of a migration, at 1,398,101 keys) |
+| slowest SET up to 3M keys | | 1.8–3.0 ms (the end of a migration, at 2,796,202 keys) |
+
+What the slowest SETs of the incremental table do, up to 3M keys:
+
+| SET | time |
+|---|---|
+| starts a migration at 786,433 / 1,572,865 keys | up to 0.25 / 0.4–0.5 ms |
+| ends a migration (frees the old table) at 699,050 / 1,398,101 / 2,796,202 keys | 0.5–0.7 / 1.3–1.5 / 1.8–3.0 ms |
+| a few SETs just after the start at 1,572,865 keys (around 1,585,000) | 0.5–1.1 ms, in 2 of 3 runs |
+
+The table on its own, with `Store`'s 64-byte slot, 2M keys, random keys
+(scratch program, `-O2`): GET hit 46–47 ns for both tables once no migration
+is under way, 70–73 ns during a migration. SET on an existing key 54 ns
+(plain) vs 66 ns (incremental) once no migration is under way, 81–83 ns during
+one.
+
+Memory of `Store` alone (`myredis_bench_memory`): 133.2 MiB (plain) vs
+**200.0 MiB** (incremental) with 1M keys, 133.2 vs 133.8 MiB with 1.4M keys.
+
+**Observations**
+- The growth run's max latency fell from 38.0 to 3.6 ms, within 10% of Redis
+  (3.3 ms). p99 and throughput didn't change.
+- Steady-state throughput didn't drop. The numbers are up to 6% higher than in
+  the previous entry, which is within the noise between two runs on different
+  occasions. CPU per request in server code went down slightly (1M SET 228 →
+  220 ns), so the extra checks cost nothing measurable through the network.
+- Inside `Store`, the median SET doubled (0.042 → 0.084 µs): about 78% of
+  inserts happen during a migration, and each of those does a lookup in both
+  tables and moves about 1.3 elements (3 steps, of which 0.75 / 1.75 are
+  moves). At 2.5M requests/s the server spends
+  about 400 ns per request, so this doesn't show.
+- SET on an existing key is 12 ns slower than with the plain table even when no
+  migration is under way. The division in `would_grow` is not the cause (an
+  integer comparison changed nothing); the cause is not known.
+- The pause is not gone: the SET that ends a migration takes 1.3–1.5 ms at
+  1.4M keys and 1.8–3.0 ms at 2.8M keys. It still doubles with the table, only
+  20–35× smaller than before (33–47 ms for the doubling at 1.57M keys).
+- Memory at 1M keys reads 200 MiB instead of 133 MiB, because the measurement
+  falls in the middle of a migration (from 786,433 to 1,398,101 keys), while
+  both tables are allocated. The plain table reached the same peak, but only
+  for the 30 ms of its rehash. Redis also keeps both tables while it resizes.
+- The 1M-key RSS of `scripts/bench.py` didn't change (135.5 MB): its loading
+  phase sends 15 SETs per key, and SETs on keys that are already in the new
+  table also do migration steps, so the migration ends before the
+  measurement.
+
+**Lessons:**
+- Spreading the work removes the big pause but leaves the work that can't be
+  split into steps: allocating the new table and freeing the old one. Those
+  still grow with the table.
+- An amortized design moves the cost to the median: the typical insert got
+  twice as slow, and the trade is worth it only because the worst case got 20
+  to 35 times faster.
+- Look at which operations are the slowest, not only how slow the slowest one
+  is: the tail is now made of migration starts and ends, not of moves.
+
+**Next steps (problems to solve):**
+- The SET that ends a migration takes 1.8–3.0 ms at 2.8M keys, and the one that
+  starts it 0.4–0.5 ms at 1.57M keys. Both double with the table: if that goes
+  on, ending the migration out of a 2^23-slot table (at about 11M keys) would
+  take 7–12 ms. Find out where that time goes.
+- A few SETs right after a migration starts take 0.5–1.1 ms. Not explained.
+- A migration only advances on inserts. A server that only receives GETs after
+  a burst of new keys keeps both tables allocated, 1.5× the table's memory, for
+  as long as the GETs go on.
+- Memory is still 1.85× Redis's at 1M keys.

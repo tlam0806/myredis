@@ -218,8 +218,6 @@ bool handle_input(std::string& in, std::string& out, Store& store) {
 
 
 bool InputHandler::handle(std::string& in, std::string& out, Store& store) {
-    // TODO(phase 2): parse every complete command into commands_, then
-    // batch_.run(commands_, out, store).
     auto run_all_commands = [this, &out, &store] () {
         batch_.run(commands_, out, store);
         commands_.clear();

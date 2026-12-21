@@ -46,7 +46,6 @@ std::variant<std::int64_t, Store::IncrError> Store::incr(std::string_view key) {
 }
 
 bool Store::expire(std::string_view key, std::chrono::milliseconds ttl) {
-    // TODO(phase 1): implement. Make tests/test_store.cpp pass.
     Entry* entry = find(key);
     if (entry == nullptr) {
         return false;
@@ -61,7 +60,6 @@ bool Store::expire(std::string_view key, std::chrono::milliseconds ttl) {
 
 std::variant<std::chrono::milliseconds, Store::NoExpiry, Store::NoSuchKey> Store::ttl(
     std::string_view key) {
-    // TODO(phase 1): implement.
     Entry* entry = find(key);
     if (entry == nullptr) {
         return Store::NoSuchKey{};

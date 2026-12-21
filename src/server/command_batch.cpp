@@ -1,19 +1,20 @@
 #include "server/command_batch.hpp"
 
+#include <algorithm>
+#include <cassert>
+
 #include "server/handler.hpp"
 
 namespace myredis {
 
 void CommandBatch::run(std::span<const Command> commands, std::string& out, Store& store) {
     for (std::size_t i = 0; i < commands.size(); i += kGroupSize) {
-        std::span<const Command> batch(commands.begin() + i, commands.begin() + std::min(commands.size(), i + kGroupSize));
-        run_batch(batch, out, store);
+        run_batch(commands.subspan(i, std::min(kGroupSize, commands.size() - i)), out, store);
     }
 }
 
 void CommandBatch::run_batch(std::span<const Command> commands, std::string& out, Store& store) {
-    hashes_.resize(commands.size());
-    // TODO(phase 2). execute() (server/handler.hpp) runs one command.
+    assert(commands.size() <= kGroupSize);
     for (std::size_t i = 0; i < commands.size(); ++i) {
         const Command& command = commands[i];
         if (command.size() < 2) continue;

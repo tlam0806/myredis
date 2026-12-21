@@ -249,7 +249,6 @@ public:
         if (capacity() == 0) {
             return;
         }
-        // TODO(phase 2)
         __builtin_prefetch(&slots_[hash & (capacity() - 1)]);
     }
 

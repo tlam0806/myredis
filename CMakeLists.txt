@@ -39,6 +39,7 @@ add_library(myredis_core
   src/server/server.cpp
   src/server/handler.cpp
   src/server/command_batch.cpp
+  src/server/shard.cpp
   src/store/store.cpp
 )
 # The readiness backend is picked at compile time: one implementation per OS,
@@ -79,6 +80,8 @@ if(MYREDIS_BUILD_TESTS)
     tests/test_incremental_hash_table.cpp
     tests/test_object_pool.cpp
     tests/test_server_smoke.cpp
+    tests/test_spsc_queue.cpp
+    tests/test_shard.cpp
   )
   target_link_libraries(myredis_tests PRIVATE myredis_core GTest::gtest_main)
   myredis_warnings(myredis_tests)

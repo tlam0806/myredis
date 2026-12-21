@@ -266,7 +266,9 @@ public:
         std::size_t cur = 0;
         while (slots_[index].hash != kEmpty && distance_at(index, slots_[index].hash) >= cur) {
             if (hash == slots_[index].hash) {
-                __builtin_prefetch(&(*pool_)[slots_[index].element]);
+                Element* ptr = &(*pool_)[slots_[index].element];
+                __builtin_prefetch(ptr);
+                __builtin_prefetch(reinterpret_cast<char*>(ptr) + sizeof(*ptr) - 1);
                 return;
             }
             ++cur;

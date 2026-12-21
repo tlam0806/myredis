@@ -1502,3 +1502,107 @@ scripts/bench.py --servers myredis --baseline <038da92 build>/build/release/myre
 - `std::hardware_destructive_interference_size` is 64 in libc++ on arm64,
   though the M-series line is 128: code that needs the line size has no
   constant for it yet.
+
+---
+
+## 2026-12-21: Network, fewer system calls per batch: no measurable change, so the next step is more cores
+
+**Problem:** after each batch the server made system calls that did nothing
+useful most of the time:
+- `flush` called `poller_.modify()` after every batch, one `kevent` each
+  time, even when the interest hadn't changed.
+- `on_readable` always read until `EAGAIN`: after a read that already emptied
+  the socket, one more `read()` that returns nothing.
+- Write interest was switched on when a write hit `EAGAIN` and off once
+  `c.out` was empty: two `kevent` calls for every client that fills its socket.
+
+**Change:** three steps, each measured against the previous one.
+1. `flush` computes the interest and calls `modify()` only when it differs
+   from what the poller has.
+2. A read shorter than the 16 KiB buffer ends the read loop. That is safe
+   because read stays **level-triggered**: if more data arrives, or the peer
+   closes, the next `kevent` reports the socket again.
+3. On kqueue, the write filter is **edge-triggered** (`EV_ADD | EV_CLEAR`) and
+   always on: it is reported once after `add()`, then only when a full socket
+   gets room again. `flush` never touches write interest; leftovers stay in
+   `c.out` until that event. `Connection::want_write` is gone. The Poller API
+   keeps its `want_write` parameter for the epoll backend.
+- Why not edge-triggered reads too: with edge-triggered, a socket is reported
+  when *new* data arrives, not while data is there. Stopping before `EAGAIN`
+  can leave bytes that are never reported again, and both sides hang (the
+  client waits for replies to commands the server never read). So the
+  `EAGAIN` read becomes mandatory: the opposite of step 2.
+- Why edge-triggered writes are safe: the server controls what it sends, and
+  only needs to hear when a full socket has room. Level-triggered write
+  interest left on with nothing to send would make `kevent` return at once,
+  forever: the loop spins at 100% CPU. That is why it used to be toggled.
+- kqueue has one filter per direction, so read and write can use different
+  modes. epoll has one registration per fd: `EPOLLET` applies to both
+  directions, so this split can't be copied as is (see Next steps).
+
+**Results:**
+
+Machine: Apple M4, 10 cores, macOS 26.5.1. 50 clients, 3-byte values, median
+of 5 rounds, baseline and new build alternating in the same rounds:
+
+```sh
+scripts/bench.py --servers myredis --baseline <baseline build>/build/release/myredis --no-growth
+```
+
+Step 1 (baseline `05d24f9`):
+
+| Keys | Pipeline | Command | req/s before → now | change | min–max overlap | CPU code (ns/req) |
+|---|---|---|---|---|---|---|
+| 100K | 1 | SET | 39.3K → 38.7K | −1.5% | yes | 1200 → 1120 |
+| 100K | 1 | GET | 39.0K → 38.9K | −0.4% | yes | 1120 → 1080 |
+| 100K | 16 | GET | 526K → 517K | −1.8% | yes | 223 → 227 |
+| 100K | 100 | GET | 2.34M → 2.32M | −0.9% | yes | 181 → 182 |
+| 1M | 100 | GET | 2.48M → 2.48M | +0.0% | yes | 180 → 182 |
+
+Steps 2 and 3 (baseline: `05d24f9` plus step 1):
+
+| Keys | Pipeline | Command | req/s before → now | change | min–max overlap | CPU code (ns/req) | CPU kernel (ns/req) |
+|---|---|---|---|---|---|---|---|
+| 100K | 1 | SET | 40.2K → 40.6K | +1.0% | yes | 1080 → 1000 | 18520 → 18760 |
+| 100K | 1 | GET | 40.1K → 39.5K | −1.6% | yes | 1040 → 960 | 18640 → 19200 |
+| 100K | 16 | GET | 598K → 608K | +1.7% | yes | 200 → 193 | 1233 → 1237 |
+| 100K | 100 | SET | 2.41M → 2.51M | +4.3% | yes | 190 → 185 | 211 → 209 |
+| 100K | 100 | GET | 2.56M → 2.59M | +1.0% | yes | 166 → 167 | 217 → 214 |
+| 1M | 100 | SET | 2.27M → 2.30M | +1.4% | yes | 209 → 209 | 224 → 221 |
+| 1M | 100 | GET | 2.41M → 2.41M | +0.2% | yes | 185 → 185 | 226 → 225 |
+
+**Observations**
+- Every range overlaps: no step is measurable in throughput. The only trace is
+  at pipeline 1, where the server's own CPU falls by 40–80 ns (step 1) and
+  80 ns (steps 2 and 3) per request.
+- Why so little: these were the *cheap* calls. At pipeline 1, the kernel
+  spends about 19 µs per request in the real `read`, `write` and wakeup of
+  the loopback TCP path; a skipped `kevent` or empty `read` is a small part
+  of that, and the server is not the bottleneck there (80% CPU). At pipeline
+  100 the extra calls were already shared by 100 commands.
+- Where the time goes at pipeline 100, per request: about 185 ns in the
+  server's code (parsing, hash table, replies) and about 215 ns in the
+  kernel. The server runs at 99–100% CPU there: it is the bottleneck.
+
+**Lessons:**
+- Level-triggered means "there is data", edge-triggered means "new data
+  arrived". With edge-triggered you must drain to `EAGAIN`; with
+  level-triggered you may stop early and the next wait catches up.
+- `EV_ENABLE` / `EV_DISABLE` (on or off) and `EV_CLEAR` (edge or level) are
+  independent flags. `EV_ADD` alone already enables a filter.
+- Removing a system call only shows if it was an expensive one, or if the
+  thread making it is the bottleneck. Measure before guessing: the CPU per
+  request (code vs kernel) says where the time actually goes.
+- One thread already makes about one `read`, one `write` and a share of a
+  `kevent` per batch, close to the floor on macOS. The remaining room is not
+  fewer system calls but more cores making them.
+
+**Next steps (problems to solve):**
+- At pipeline 100 the server uses 100% of **one** core; the other 9 are idle.
+  Throughput is capped by one thread, and both halves of its time (the
+  kernel's I/O and the server's code) run on that core. Spreading the work
+  means more than one thread touches the keys: two threads running INCR on
+  the same key can both read 5 and both write 6.
+- The epoll backend still uses `want_write`, but `flush` now always passes
+  `false`: on Linux, a reply that doesn't fit in the socket is never sent.
+  Only the macOS build is correct.

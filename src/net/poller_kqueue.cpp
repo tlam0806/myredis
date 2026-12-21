@@ -19,15 +19,17 @@ constexpr int kMaxBatch = 256;
     throw std::system_error(errno, std::generic_category(), what);
 }
 
-// kqueue has one filter per direction. We always register both filters and
-// toggle them with EV_ENABLE / EV_DISABLE, which keeps add() and modify()
-// identical and makes remove() always valid.
+// kqueue has one filter per direction. We always register both filters, which
+// keeps add() and modify() identical and makes remove() always valid. Read is
+// level-triggered and toggled with EV_ENABLE / EV_DISABLE.
 void set_filters(int kq, int fd, bool want_read, bool want_write) {
     struct kevent changes[2];
     EV_SET(&changes[0], fd, EVFILT_READ, EV_ADD | (want_read ? EV_ENABLE : EV_DISABLE), 0, 0,
            nullptr);
-    EV_SET(&changes[1], fd, EVFILT_WRITE, EV_ADD | (want_write ? EV_ENABLE : EV_DISABLE), 0, 0,
-           nullptr);
+    // Write is edge-triggered and always on: kqueue reports it only when a full
+    // socket gets room again, so it never needs toggling.
+    (void)want_write;
+    EV_SET(&changes[1], fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, nullptr);
     if (::kevent(kq, changes, 2, nullptr, 0, nullptr) < 0) fail("kevent(add)");
 }
 

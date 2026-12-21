@@ -1071,7 +1071,7 @@ Step 1 alone (hash instead of distance, elements still in the slots) cost
 
 ---
 
-## 2026-12-21: Phase 2, pipelined commands run in groups with prefetching: +22% GET at 1M keys
+## 2026-12-21: Phase 2, pipelined commands run in groups with prefetching: +26% GET at 1M keys
 
 **Problem:** the previous entry left every GET hit waiting on two cache misses
 in a row, the slot and then the element in the pool. The server handled one
@@ -1121,42 +1121,49 @@ issues loads for the next keys, so the misses of a group overlap.
 **Results:**
 
 Machine: Apple M4, 10 cores, macOS 26.5.1. 50 clients, 3-byte values, median
-of 5 rounds. "Before" is `d3228b7` (previous entry). The two versions ran one
-after the other, not alternating, so small differences are within the drift
-between runs.
+of 5 rounds. "Before" is `d3228b7` (previous entry), run as the baseline in the
+same rounds as the new build, the order reversed every round:
 
 ```sh
-scripts/bench.py --servers myredis --myredis <before>/build/release/myredis
-scripts/bench.py --servers myredis
+scripts/bench.py --servers myredis --baseline <d3228b7 build>/build/release/myredis
 ```
 
-| Keys | Pipeline | Command | req/s before | **req/s now** | p99 (ms) before → now | CPU code (ns/req) before → now |
-|---|---|---|---|---|---|---|
-| 100K | 1 | SET | 43.4K | 39.7K | 1.33 → 1.76 | 1080 → 1160 |
-| 100K | 1 | GET | 42.7K | 39.5K | 1.31 → 1.75 | 1040 → 1120 |
-| 100K | 16 | SET | 660K | 631K | 1.72 → 1.57 | 210 → 207 |
-| 100K | 16 | GET | 655K | 631K | 1.61 → 1.61 | 197 → 197 |
-| 100K | 100 | SET | 3.11M | 2.97M | 3.16 → 3.29 | 147 → 156 |
-| 100K | 100 | GET | 3.23M | 3.13M | 3.05 → 3.15 | 136 → 137 |
-| 1M | 100 | SET | 2.24M | **2.76M** | 4.33 → 3.57 | 281 → **179** |
-| 1M | 100 | GET | 2.32M | **2.84M** | 4.18 → 3.46 | 266 → **171** |
+| Keys | Pipeline | Command | req/s before → **now** | change | min–max overlap | p99 (ms) | CPU code (ns/req) |
+|---|---|---|---|---|---|---|---|
+| 100K | 1 | SET | 40K → 39.6K | −1.0% | yes | 1.74 → 1.74 | 1120 → 1160 |
+| 100K | 1 | GET | 40K → 39.7K | −0.8% | yes | 1.73 → 1.61 | 1120 → 1080 |
+| 100K | 16 | SET | 615K → 605K | −1.6% | yes | 1.53 → 1.61 | 303 → 223 |
+| 100K | 16 | GET | 608K → 604K | −0.7% | yes | 1.62 → 1.62 | 297 → 217 |
+| 100K | 100 | SET | 2.64M → 2.80M | +6.1% | yes | 3.72 → 3.51 | 192 → 166 |
+| 100K | 100 | GET | 2.71M → 2.85M | +5.4% | yes | 3.65 → 3.44 | 180 → 156 |
+| 1M | 100 | SET | 2.07M → **2.54M** | **+22.8%** | no | 4.70 → 3.85 | 312 → **190** |
+| 1M | 100 | GET | 2.12M → **2.66M** | **+25.6%** | no | 4.60 → 3.66 | 299 → **184** |
+| growth run | 16 | SET | 579K → 575K | −0.7% | | max 4.0 → 3.0 | |
 
-At 1M keys the min–max ranges don't overlap (GET 2.31–2.32M before,
-2.82–2.87M now). Memory is unchanged (73 MB at 1M keys), and so is the growth
-run (632K → 619K req/s, max 2.6 → 2.8 ms).
+Memory is unchanged (71.8 MB at 1M keys, 192.4 MB at the end of the growth
+run).
+
+A first measurement ran the two builds one after the other (two runs of the
+script, 5 rounds each). It found the same gain at 1M keys (GET 2.32M → 2.84M,
++22%) but also a 3–5% loss at 100K keys, pipeline 100, and 4–9% at pipeline 1
+and 16. Run in the same rounds, those losses are gone: they were drift of the
+machine between the two runs. `bench.py` got `--baseline` for this.
 
 **Observations**
-- At 1M keys and pipeline 100: +22% GET, +23% SET, a third less CPU per
-  request, and p99 down 17%. Redis did 2.03M GET/s in the previous entry, so
-  myredis is now about 40% faster on that test.
-- It more than gives back the 12–13% the object pool cost at 1M keys (GET
-  2.64M before the pool, 2.84M now).
+- At 1M keys and pipeline 100: +23% SET, +26% GET, 38–39% less CPU per request,
+  p99 down 18–20%. The min–max ranges of the two builds don't overlap.
+- It more than gives back what the object pool cost at 1M keys (12–13% in the
+  previous entry).
 - At 100K keys the slots and elements fit in the 16 MiB L2 cache: there is
-  little to hide, and pipeline 100 is 3–5% slower, the cost of hashing every
-  key twice and walking its slots one more time.
-- At pipeline 1 and 16 the code CPU per request barely changed, but the
-  kernel time per request went up too (17.4 → 19.1 µs at pipeline 1), which
-  this change doesn't touch: most of that gap is drift between the two runs.
+  little to hide, and no measurable difference either way (+5–6% at pipeline
+  100, inside the noise). Hashing every key twice and walking its slots twice
+  doesn't show.
+- At pipeline 16 the server's own code got 25% cheaper per request (300 → 220
+  ns), but throughput didn't move: each request also spends about 1200 ns in
+  the kernel (system calls), and that is what limits it there.
+- Absolute numbers are lower than when each server runs alone (the baseline
+  did 2.32M GET/s alone at 1M keys, 2.12M here): compare builds within one run,
+  not across runs.
 
 **Lessons:**
 - Prefetching needs independent work to overlap with. Pipelining provides
@@ -1170,19 +1177,19 @@ run (632K → 619K req/s, max 2.6 → 2.8 ms).
 - A `string_view` is only as alive as the buffer it points into: erasing the
   consumed input before running the commands corrupted the first command.
 - A gain that depends on cache misses only shows when the data is bigger than
-  the cache: 1M keys gained 22%, 100K keys lost 3%.
+  the cache: +26% at 1M keys, nothing measurable at 100K.
+- Compare two builds in the same rounds, alternating. Measured one after the
+  other, the machine's drift produced a 3–9% "loss" that didn't exist, and it
+  would have sent the next step after the wrong problem.
 
 **Next steps (problems to solve):**
-- At 100K keys, pipeline 100 is 3–5% slower: every key is hashed twice and its
-  slots walked twice, and when the data is in cache that costs more than the
-  prefetch saves.
+- Every key is hashed twice and its slots walked twice (prefetch, then the real
+  lookup). No measurable cost in this run, even at 100K keys.
 - An element is 56 bytes, so about 3 elements in 8 cross a 128-byte line, and
   the prefetch brings only the first line. The value and the expiry time, which
-  a GET reads, are the part that lands in the second.
+  a GET reads, are the part that lands in the second. Not measured: the
+  hardware may already fetch the next line.
 - During a migration the guess "home slot before the cursor means the key has
   moved" is wrong for the wrapped keys at the start of the old table.
-- `bench.py` measures one binary per run: comparing two builds of myredis
-  can't alternate rounds, so drift between the runs isn't separated from the
-  change.
 - No limit on what one read can queue: a client that streams a huge pipeline
   fills the input, the command vector and the output before anything is sent.

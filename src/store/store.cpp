@@ -10,7 +10,11 @@ Store::TimePoint Store::real_now() {
 }
 
 void Store::set(std::string_view key, std::string_view value) {
-    *map.try_emplace(key).first = Entry{std::string(value), kNever};
+    auto [it, inserted] = map.try_emplace(key, value, kNever);
+    if (!inserted) {
+        it->value = value;
+        it->expires_at = kNever;
+    }
 }
 
 std::optional<std::string_view> Store::get(std::string_view key) {

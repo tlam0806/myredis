@@ -13,7 +13,11 @@ struct Event {
 
 // Thin wrapper over the OS readiness API: epoll on Linux, kqueue on macOS.
 // The backend is chosen at compile time (one .cpp per platform), so there is
-// no virtual dispatch on the hot path. Both backends are level-triggered.
+// no virtual dispatch on the hot path.
+//
+// kqueue (macOS): read is level-triggered and toggled by want_read. Write is
+// edge-triggered and always on, whatever want_write says: it is reported once
+// after add(), then only when a full socket gets room again.
 //
 // Note: kqueue reports read and write readiness as separate events, so the
 // same fd may appear twice in one wait() result. Callers must handle that.

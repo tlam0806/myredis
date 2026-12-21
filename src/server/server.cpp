@@ -62,6 +62,9 @@ void Server::accept_all() {
 // (`c` is then destroyed: don't touch it).
 //
 //  - Read what has arrived into c.in. The socket is non-blocking.
+//  - A read shorter than the buffer emptied the socket: stop without the
+//    extra read() that would only return EAGAIN. Read is level-triggered, so
+//    anything arriving later is reported by the next wait.
 //  - Let handle_input() run the complete commands, then send the replies.
 //  - read() == 0: the client is done sending, but may still be reading. Answer
 //    the commands it already sent, then close.
@@ -78,6 +81,9 @@ bool Server::on_readable(int fd, Connection& c) {
         ssize_t n = read(fd, buf, sizeof(buf));
         if (n > 0) {
             c.in.append(buf, n);
+            if (n < (ssize_t)sizeof(buf)) {
+                break;
+            }
             continue;
         }
         if (n == 0) {
@@ -101,9 +107,10 @@ bool Server::on_readable(int fd, Connection& c) {
 //    rest in c.out and let the poller tell us when to continue; never block or
 //    retry in a loop, other clients are waiting.
 //  - c.closing and nothing left to send: close.
-//  - Keep the poller's interest (want_read / want_write) up to date, and call
-//    poller_.modify() only when it changes. The poller is level-triggered:
-//    asking for something that is always ready makes run() spin at 100% CPU.
+//  - Write interest is never touched: on kqueue the write filter is
+//    edge-triggered and always on (see poller.hpp), so the next writable
+//    event, once the socket has room, sends what is left. Only read interest
+//    changes (off once closing), and modify() runs only when it does.
 bool Server::flush(int fd, Connection& c) {
     while (c.out.size()) {
         ssize_t n = write(fd, c.out.data(), c.out.size());
@@ -114,16 +121,18 @@ bool Server::flush(int fd, Connection& c) {
         }
         c.out.erase(0, n);
     }
-    c.want_write = !c.out.empty();
-    if (c.closing) {
-        if (c.out.empty()) {
-            close_conn(fd);
-            return false;
-        } else {
-            c.want_read = false;
-        }
+    if (c.closing && c.out.empty()) {
+        close_conn(fd);
+        return false;
     }
-    poller_.modify(fd, c.want_read, c.want_write);
+    // Compute the interest first and compare it with what the poller has:
+    // each modify() is a system call (kevent / epoll_ctl), and most batches
+    // change nothing.
+    const bool want_read = !c.closing;
+    if (want_read != c.want_read) {
+        poller_.modify(fd, want_read, false);
+        c.want_read = want_read;
+    }
     return true;
 }
 

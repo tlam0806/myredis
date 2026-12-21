@@ -15,7 +15,6 @@ struct Connection {
     std::string in;   // received bytes not yet consumed by the parser
     std::string out;  // reply bytes not yet written to the socket
     bool want_read = true;
-    bool want_write = false;
     // No more input will be handled; close as soon as `out` has been sent.
     bool closing = false;
 };

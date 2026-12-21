@@ -87,7 +87,6 @@ public:
 
     // Elements in both tables.
     std::size_t size() const {
-        // TODO(phase 2)
         return old_.size() + table_.size();
     }
 
@@ -95,7 +94,6 @@ public:
 
     // Whether a migration is under way: the old table still holds elements.
     bool migrating() const {
-        // TODO(phase 2)
         return old_.size() > 0;
     }
 
@@ -140,7 +138,6 @@ public:
             cursor_ = 0;
         }
         migrate(kStepsPerInsert);
-        // TODO(phase 2)
         return table_.try_emplace(std::forward<Q>(key), std::forward<Args>(args)...);
     }
 
@@ -171,31 +168,9 @@ public:
         return table_.hash_of(key);  // both tables use the same Hash
     }
 
-    void prefetch_slot(HashValue hash) const {
-        if (!migrating()) { 
-            table_.prefetch_slot(hash);
-        } else {
-            std::size_t index = hash % old_.capacity();
-            if (index >= cursor_) { // the element is still in the old table
-                old_.prefetch_slot(hash);
-            } else {
-                table_.prefetch_slot(hash);
-            }
-        }
-    }
+    void prefetch_slot(HashValue hash) const { table_for(hash).prefetch_slot(hash); }
 
-    void prefetch_element(HashValue hash) const {
-        if (!migrating()) { 
-            table_.prefetch_element(hash);
-        } else {
-            std::size_t index = hash % old_.capacity();
-            if (index >= cursor_) { // the element is still in the old table
-                old_.prefetch_element(hash);
-            } else {
-                table_.prefetch_element(hash);
-            }
-        }
-    }
+    void prefetch_element(HashValue hash) const { table_for(hash).prefetch_element(hash); }
 
     // Does up to `steps` steps of the migration under way, if any: for the event
     // loop, when the server is idle. Returns whether a migration is still under
@@ -204,7 +179,6 @@ public:
         if (old_.empty()) {
             return false;
         }
-        // TODO(phase 2)
         while (steps--) {
             assert(cursor_ < old_.capacity());
             if (old_.occupied_at(cursor_)) {
@@ -227,6 +201,18 @@ private:
 
     using Table = HashTable<K, V, Hash>;
     using Pool = typename Table::Pool;
+
+    // The table that most likely holds a key whose hash is `hash`, for the
+    // prefetches. During a migration the cursor has moved every element whose
+    // home slot in old_ is before it, except wrapped ones (home slot near the
+    // end, stored at the start), which this guess gets wrong: a hint only.
+    const Table& table_for(HashValue hash) const {
+        if (!migrating()) {
+            return table_;
+        }
+        std::size_t home = hash & (old_.capacity() - 1);
+        return home >= cursor_ ? old_ : table_;
+    }
 
     Hash hash_{};
     // Declared before the tables, so it is destroyed after them: their

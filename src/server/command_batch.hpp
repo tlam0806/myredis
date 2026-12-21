@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <span>
 #include <string>
@@ -29,8 +30,8 @@ namespace myredis {
 //    prefetch found is not: a SET earlier in the group may move slots around.
 //    Each command does its real lookup, in order, so the replies are exactly
 //    those of running the commands one at a time. Only the time changes.
-//  - The hash buffer is reused between calls, so after the first call it
-//    allocates nothing. One object serves every connection of a server.
+//  - The hashes fit in a fixed array of kGroupSize, so running allocates
+//    nothing. One object serves every connection of a server.
 class CommandBatch {
 public:
     // Commands handled together: enough to overlap the misses, few enough that
@@ -46,10 +47,12 @@ public:
     void run(std::span<const Command> commands, std::string& out, Store& store);
 
 private:
-    // Change this if you like.
+    // Runs one group: at most kGroupSize commands.
     void run_batch(std::span<const Command> commands, std::string& out, Store& store);
     
-    std::vector<Store::KeyHash> hashes_;
+    // The hashes of the current group's keys (an entry is unused for a command
+    // without a key).
+    std::array<Store::KeyHash, kGroupSize> hashes_{};
 };
 
 }  // namespace myredis

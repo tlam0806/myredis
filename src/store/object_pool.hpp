@@ -69,7 +69,6 @@ public:
     ObjectPool& operator=(ObjectPool&& other) noexcept {
         assert(living_ == 0);
         ObjectPool tmp = std::move(other);
-        // TODO(phase 2)
         swap(tmp);
         return *this;
     }
@@ -117,7 +116,6 @@ public:
 
     // Live objects: allocated and not released yet.
     std::size_t size() const {
-        // TODO(phase 2)
         return living_;
     }
 
@@ -126,7 +124,6 @@ public:
     // Slots in the chunks allocated so far, live or not: a multiple of
     // ChunkSize.
     std::size_t capacity() const {
-        // TODO(phase 2)
         return ChunkSize * chunks_.size();
     }
 

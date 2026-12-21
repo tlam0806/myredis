@@ -6,18 +6,26 @@ Usage (from the project root):
     cmake --preset release && cmake --build --preset release
     scripts/bench.py                    # full: 5 rounds, about 10 minutes
     scripts/bench.py --quick            # 1 round, fewer requests: only for a quick try
-    scripts/bench.py --servers myredis  # measure myredis only, e.g. before/after a change
+    scripts/bench.py --servers myredis  # measure myredis only
+    scripts/bench.py --servers myredis --baseline /path/to/old/myredis
+                                        # before/after a change: two builds, alternating
 
-The script starts both servers on their own ports (16380 and 16379, so it
-doesn't touch servers already running), loads keys, measures, then stops the
-servers. Then comes the growth run: each round starts a fresh, empty server and
-SETs new keys into it, so the hash table grows during the measurement. Results
-are printed as markdown tables to paste into NOTES.md; progress goes to stderr.
+The script starts the servers on their own ports (16380 and 16379, and 16381
+for a --baseline build, so it doesn't touch servers already running), loads
+keys, measures, then stops the servers. Then comes the growth run: each round
+starts a fresh, empty server and SETs new keys into it, so the hash table grows
+during the measurement. Results are printed as markdown tables to paste into
+NOTES.md; progress goes to stderr.
 
 How it measures:
-  - Each round measures each server once, swapping the order between rounds,
-    so background noise (other programs on the machine) affects both equally.
+  - Each round measures each server once, reversing the order between rounds,
+    so background noise (other programs on the machine) affects all equally.
     The table shows the median, plus the min–max of throughput to show the noise.
+  - To compare two builds of myredis, pass the old one with --baseline: it runs
+    as a third server, "baseline", in the same rounds. Measuring one build after
+    the other instead would count the machine's drift between the runs (heat,
+    background load) as a difference between the builds. A last table then
+    gives the change from baseline to myredis.
   - Before measuring, it loads almost every key, so GET always finds its key.
   - It reads the server process's CPU time before and after each measurement
     and divides by the number of requests: "code" is time running server code
@@ -64,7 +72,7 @@ GROWTH_REQUESTS = 3_000_000
 GROWTH_KEYSPACE = 100_000_000
 GROWTH_PIPELINE = 16
 CLIENTS = 50
-PORTS = {"myredis": 16380, "redis": 16379}
+PORTS = {"myredis": 16380, "redis": 16379, "baseline": 16381}
 
 
 def die(message):
@@ -304,6 +312,39 @@ def report_growth(growth, names, rounds, scale):
               f"| {min(maxes):.1f}–{max(maxes):.1f} | {med('rss'):.1f} |")
 
 
+def report_change(results, growth, rounds):
+    """Change from the baseline build to myredis, measured in the same rounds."""
+    def med(runs, field):
+        return statistics.median(run[field] for run in runs)
+
+    def pct(before, after):
+        return f"{(after - before) / before * 100:+.1f}%"
+
+    print("\nChange from baseline to myredis (medians; the ranges show whether the\n"
+          "min–max of the two builds overlap):\n")
+    print("| Keys | Pipeline | Command | requests/s baseline → myredis | change | ranges overlap "
+          "| p99 (ms) | CPU code (ns/req) |")
+    print("|---|---|---|---|---|---|---|---|")
+    for (keys, pipeline, test, name), new in results.items():
+        if name != "myredis" or (keys, pipeline, test, "baseline") not in results:
+            continue
+        old = results[(keys, pipeline, test, "baseline")]
+        old_rps = [run["rps"] for run in old]
+        new_rps = [run["rps"] for run in new]
+        overlap = max(old_rps) >= min(new_rps) and max(new_rps) >= min(old_rps)
+        overlap_text = "1 round" if rounds < 2 else ("yes" if overlap else "no")
+        print(f"| {human(keys)} | {pipeline} | {test.upper()} "
+              f"| {human(med(old, 'rps'))} → {human(med(new, 'rps'))} "
+              f"| {pct(med(old, 'rps'), med(new, 'rps'))} | {overlap_text} "
+              f"| {med(old, 'p99'):.2f} → {med(new, 'p99'):.2f} "
+              f"| {med(old, 'user_ns'):.0f} → {med(new, 'user_ns'):.0f} |")
+    old, new = growth["baseline"], growth["myredis"]
+    print(f"| growth run | {GROWTH_PIPELINE} | SET "
+          f"| {human(med(old, 'rps'))} → {human(med(new, 'rps'))} "
+          f"| {pct(med(old, 'rps'), med(new, 'rps'))} | | max {med(old, 'max'):.1f} → "
+          f"{med(new, 'max'):.1f} | |")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--servers", default="myredis,redis",
@@ -314,11 +355,20 @@ def main():
                         help="1 round, 5 times fewer requests: only for a quick try")
     parser.add_argument("--myredis", type=Path, default=ROOT / "build" / "release" / "myredis",
                         help="myredis executable to measure (default: build/release/myredis)")
+    parser.add_argument("--baseline", type=Path,
+                        help="another myredis executable, e.g. a build of an older commit, "
+                             "measured in the same rounds to compare with --myredis")
     args = parser.parse_args()
 
     names = [n.strip() for n in args.servers.split(",") if n.strip()]
-    if not names or any(n not in PORTS for n in names):
+    if not names or any(n not in ("myredis", "redis") for n in names):
         die("--servers only accepts myredis and/or redis")
+    if args.baseline:
+        if "myredis" not in names:
+            die("--baseline compares with myredis: keep myredis in --servers")
+        if not args.baseline.exists():
+            die(f"{args.baseline} not found")
+        names.insert(0, "baseline")
     rounds = 1 if args.quick else args.rounds
     scale = 5 if args.quick else 1
 
@@ -334,6 +384,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         commands = {
             "myredis": [str(args.myredis), "--port", str(PORTS["myredis"])],
+            "baseline": [str(args.baseline), "--port", str(PORTS["baseline"])],
             "redis": ["redis-server", "--port", str(PORTS["redis"]), "--bind", "127.0.0.1",
                       "--save", "", "--appendonly", "no", "--dir", tmp],
         }
@@ -352,6 +403,8 @@ def main():
 
     report(results, memory, names, rounds)
     report_growth(growth, names, rounds, scale)
+    if "baseline" in names:
+        report_change(results, growth, rounds)
 
 
 if __name__ == "__main__":

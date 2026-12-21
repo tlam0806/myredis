@@ -170,7 +170,7 @@ public:
 
     void prefetch_slot(HashValue hash) const { table_for(hash).prefetch_slot(hash); }
 
-    void prefetch_element(HashValue hash) const { table_for(hash).prefetch_element(hash); }
+    const V* prefetch_element(HashValue hash) const { return table_for(hash).prefetch_element(hash); }
 
     // Does up to `steps` steps of the migration under way, if any: for the event
     // loop, when the server is idle. Returns whether a migration is still under

@@ -227,14 +227,15 @@ public:
     //   const auto h = table.hash_of(key);   // once per key
     //   table.prefetch_slot(h);              // early
     //   ...                                  // other work while the line loads
-    //   table.prefetch_element(h);           // later: the slot is in cache now
-    //   ...
+    //   const V* v = table.prefetch_element(h);  // later: the slot is in cache now
+    //   ...                                  // later still: v's members, e.g. a
+    //                                        // buffer it points to, can be prefetched
     //   table.find(key);                     // the real lookup, mostly cache hits
     //
-    // The two prefetch functions are hints: they change nothing, and their
-    // result is never used, so a hint that is wrong (the table changed in
-    // between, or the key isn't there) costs time but never correctness. They
-    // work on any table, also one with capacity 0, and never block.
+    // The prefetch functions are hints: they change nothing, so a hint that is
+    // wrong (the table changed in between, or the key isn't there) costs time
+    // but never correctness. They work on any table, also one with capacity 0,
+    // and never block.
     // -----------------------------------------------------------------------
 
     // The hash the table uses for `key` (any Q that Hash accepts).
@@ -253,27 +254,35 @@ public:
     }
 
     // Asks the CPU to start loading the element that a key whose hash is
-    // `hash` most likely refers to. Reads slots to find it: call it after
-    // prefetch_slot(hash) had time to bring them into cache.
-    void prefetch_element(HashValue hash) const {
+    // `hash` most likely refers to (both of its cache lines, if it crosses
+    // one). Reads slots to find it: call it after prefetch_slot(hash) had time
+    // to bring them into cache.
+    //
+    // Returns that element's value, or nullptr if no slot has this hash. Only
+    // a hint, never a lookup result: it may be another key's value (two keys
+    // can share a 32-bit hash), and it is valid only until the table next
+    // changes. Computing it reads nothing of the element, so it doesn't wait
+    // for the line to arrive.
+    const V* prefetch_element(HashValue hash) const {
         if (capacity() == 0) {
-            return;
+            return nullptr;
         }
         if (pool_ == nullptr) {
-            return;
+            return nullptr;
         }
         std::size_t index = hash & (capacity() - 1);
         std::size_t cur = 0;
         while (slots_[index].hash != kEmpty && distance_at(index, slots_[index].hash) >= cur) {
             if (hash == slots_[index].hash) {
-                Element* ptr = &(*pool_)[slots_[index].element];
+                const Element* ptr = &(*pool_)[slots_[index].element];
                 __builtin_prefetch(ptr);
-                __builtin_prefetch(reinterpret_cast<char*>(ptr) + sizeof(*ptr) - 1);
-                return;
+                __builtin_prefetch(reinterpret_cast<const char*>(ptr) + sizeof(*ptr) - 1);
+                return &ptr->value;
             }
             ++cur;
             index = increase_index(index);
         }
+        return nullptr;
     }
 
 private:

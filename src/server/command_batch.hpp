@@ -25,13 +25,16 @@ namespace myredis {
 //    from).
 //  - Commands are taken kGroupSize at a time. For a group: hash each command's
 //    key and prefetch its slot; then prefetch each key's element (its slot is
-//    in cache by then); then run the commands, in order, with execute().
-//  - Only the hashes are kept between the phases. The slot or element a
-//    prefetch found is not: a SET earlier in the group may move slots around.
-//    Each command does its real lookup, in order, so the replies are exactly
-//    those of running the commands one at a time. Only the time changes.
-//  - The hashes fit in a fixed array of kGroupSize, so running allocates
-//    nothing. One object serves every connection of a server.
+//    in cache by then); then prefetch each value's buffer, whose address is in
+//    the element (in cache by then); then run the commands, in order, with
+//    execute().
+//  - The hashes and the entries found are kept between the prefetch passes,
+//    which run before any command of the group. The run pass uses neither: a
+//    SET earlier in the group may move slots around or free an entry. Each
+//    command does its real lookup, in order, so the replies are exactly those
+//    of running the commands one at a time. Only the time changes.
+//  - The hashes and entries fit in fixed arrays of kGroupSize, so running
+//    allocates nothing. One object serves every connection of a server.
 class CommandBatch {
 public:
     // Commands handled together: enough to overlap the misses, few enough that
@@ -53,6 +56,11 @@ private:
     // The hashes of the current group's keys (an entry is unused for a command
     // without a key).
     std::array<Store::KeyHash, kGroupSize> hashes_{};
+    // The entries the element prefetch found (nullptr: none, or a command
+    // without a key). Read only by the value prefetch pass, before any command
+    // of the group runs: a command can free or move an entry, so they are never
+    // used to answer one.
+    std::array<const Store::Entry*, kGroupSize> entries_{};
 };
 
 }  // namespace myredis

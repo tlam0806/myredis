@@ -1406,3 +1406,99 @@ ranges, same memory.
   holds 3 bytes keeps its 1 KB buffer.
 - INCR passes `std::to_string(0)` to `try_emplace`, built on every call even
   when the key exists (short, so no malloc, but the same pattern).
+
+---
+
+## 2026-12-21: Phase 2, prefetch GET's value buffer in its own pass: +10% GET at 1M keys with 23-byte values
+
+**Problem:** a value of 23 bytes or more lives in a heap buffer outside the
+element (previous entry). A GET then waits on three dependent misses: the
+slot, the element, then the buffer, whose address is stored in the element.
+The batch hid the first two. The 22 → 23 byte step cost GET 60 ns of CPU at
+1M keys (146 → 206 ns).
+
+**Change:** a fourth pass in each group of 16, between the element prefetch
+and the run:
+1. hash each key, prefetch its slot;
+2. prefetch its element, and keep the pointer to the value it found;
+3. **new:** for each value found, prefetch `value.data()`, the buffer;
+4. run the commands in order with `execute()`.
+- `HashTable::prefetch_element` now returns `const V*`: the value of the
+  first slot whose 32-bit hash matches, or `nullptr`. `Element` stays
+  private, and the table doesn't need to know `V` is a string: only the batch
+  reads `Entry::value`. `IncrementalHashTable` and `Store` forward it.
+- Why a separate pass: the buffer's address is inside the element, so it can
+  only be read once the element has arrived. Reading it in pass 2, right
+  after prefetching the element, would wait for it; in pass 3 the 16 elements
+  have had time to land, and the 16 buffer misses travel together.
+- Pass 3 is the first prefetch pass that reads memory through a pointer the
+  table gave. That is safe only because no command of the group has run yet:
+  nothing can have freed or moved the element. The pointers are never used to
+  answer a command; pass 4 looks every key up again, in order.
+- For a value of 22 bytes or less, `data()` points inside the element, which
+  is already in cache: the prefetch is harmless, no branch needed.
+- Only the first line of the buffer is prefetched. For a long value, the
+  hardware prefetcher streams the following lines once `memcpy` reads the
+  first ones in order; prefetching every line of a 1 KB value would mean 128
+  prefetches per group, more than a core keeps in flight.
+
+**Results:**
+
+Machine: Apple M4, 10 cores, macOS 26.5.1. 50 clients, median of 5 rounds,
+pipeline 100, the baseline (`038da92`, the previous entry) and the new build
+alternating in the same rounds:
+
+```sh
+scripts/bench.py --servers myredis --baseline <038da92 build>/build/release/myredis \
+    --configs 1M:100,100K:100 --no-growth --value-size 23   # also 1024 and 3
+```
+
+| Value size | Keys | Command | req/s before → now | change | min–max overlap | CPU code (ns/req) |
+|---|---|---|---|---|---|---|
+| 23 | 1M | GET | 2.68M → **2.96M** | **+10.2%** | no | 197 → **157** |
+| 23 | 100K | GET | 3.39M → 3.29M | −3.0% | yes | 128 → 133 |
+| 23 | 1M | SET | 2.80M → 2.77M | −1.2% | yes | 175 → 179 |
+| 23 | 100K | SET | 3.11M → 3.08M | −1.0% | yes | 150 → 156 |
+| 1024 | 1M | GET | 994K → 1.01M | +1.7% | yes | 372 → 344 |
+| 1024 | 100K | GET | 1.17M → 1.18M | +1.4% | yes | 314 → 304 |
+| 1024 | 1M | SET | 961K → 1.02M | +5.7% | yes | 394 → 369 |
+| 3 | 1M | GET | 2.55M → 2.51M | −1.3% | yes | 175 → 179 |
+| 3 | 100K | GET | 2.59M → 2.64M | +1.8% | yes | 165 → 164 |
+
+**Observations**
+- 23-byte values at 1M keys: GET +10%, 40 ns less CPU per request, two thirds
+  of the 60 ns the heap buffer cost. 157 ns is close to the 146 ns of a
+  22-byte value, which has no buffer.
+- At 100K keys everything is in cache: nothing to hide, and the −3% (inside
+  the noise) fits an extra pass that costs a few nanoseconds.
+- 1024-byte values: GET's code CPU falls 28 ns, but each GET also spends about
+  635 ns in the kernel sending 1 KB through the socket, which sets the pace.
+  Throughput can't show whether a second line would help long values.
+- 3-byte values: no buffer, and the extra pass costs nothing measurable.
+- SET doesn't use pass 3's result: unchanged.
+
+**Lessons:**
+- A chain of dependent misses is hidden one link per pass: each pass can only
+  prefetch what the previous one brought in. Slot → element → buffer took
+  three passes.
+- `&ptr->value` doesn't read memory: the compiler turns it into
+  `ptr + offsetof(Element, value)`, one add of a constant. Taking a member's
+  address (`&x.member`, `&arr[i]`, `ptr + n`) only computes a location; a load
+  happens only when a value is used (compared, copied, passed by value). So
+  `prefetch_element` can return `&ptr->value` without waiting for the element,
+  and the first real read of the element is in the next pass
+  (`entries_[i]->value.data()` reads the string header).
+- Returning a pointer from a prefetch turns a hint into something read: it
+  is safe only while nothing has changed the table, so it must stay inside
+  the prefetch passes.
+- Once the kernel dominates (1 KB values), a gain in the server's code
+  doesn't show in throughput: read the CPU per request too.
+
+**Next steps (problems to solve):**
+- 10–20 ns of the 60 ns are still there at 23 bytes. About 1 buffer in 8
+  crosses a 128-byte line, and only the first line is prefetched.
+- No test checks the pointer `prefetch_element` returns (only that it is safe
+  to call).
+- `std::hardware_destructive_interference_size` is 64 in libc++ on arm64,
+  though the M-series line is 128: code that needs the line size has no
+  constant for it yet.

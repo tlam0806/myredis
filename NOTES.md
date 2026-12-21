@@ -1193,3 +1193,93 @@ machine between the two runs. `bench.py` got `--baseline` for this.
   moved" is wrong for the wrapped keys at the start of the old table.
 - No limit on what one read can queue: a client that streams a huge pipeline
   fills the input, the command vector and the output before anything is sent.
+
+---
+
+## 2026-12-21: Phase 2, prefetch the element's second cache line too: about +5% GET at 1M keys (not proven)
+
+**Problem:** the previous entry's prefetch loads only the cache line that holds
+an element's first byte. An element is 56 bytes (key 24, value 24, expiry 8)
+and an Apple M cache line is 128, so some elements spill into the next line,
+and that part (the value and the expiry, which a GET reads) wasn't prefetched.
+Also asked: does the slot walk itself often leave its first line?
+
+A scratch program (fill a table with redis-benchmark's keys, then walk every
+stored key and 200K missing ones, using the real addresses) measured both:
+
+| Keys | Load | Mean slots per hit | Hits of 1 slot | Slots span 2 lines: hits / misses | Element crosses a line |
+|---|---|---|---|---|---|
+| 100K | 0.38 | 1.31 | 75% | 1.9% / 3.2% | 37.5% |
+| 1M | 0.48 | 1.46 | 67% | 2.8% / 4.3% | 37.5% |
+| 1.2M | 0.57 | 1.67 | 58% | 4.2% / 6.0% | 37.5% |
+| 1.4M | 0.67 | 2.00 | 47% | 6.3% / 8.3% | 37.5% |
+| 1.57M | 0.75 (the limit) | 2.49 | 37% | 9.3% / 11.7% | 37.5% |
+
+- 37.5% is exactly 6 in 16: 16 elements take 896 bytes, exactly 7 lines, so
+  the pattern repeats every 16 elements. Exactly 6 in 16 also means the
+  pool's chunks start on a line boundary.
+- The slot walk reaches a second line in only 2–3% of lookups at the
+  benchmark's sizes, under 10% even in a table full to the limit. Not worth a
+  prefetch that every lookup would pay for.
+
+**Change:** one more `__builtin_prefetch` in `HashTable::prefetch_element`, on
+the element's last byte (`reinterpret_cast<char*>(ptr) + sizeof(*ptr) - 1`).
+It brings the next line only when the element crosses into it; otherwise it
+asks again for a line already on its way, which costs next to nothing.
+Prefetching `ptr + 128` instead would load an extra line for every element,
+also the 62.5% that fit in one. `sizeof(*ptr)` doesn't read the element: the
+operand of `sizeof` is never evaluated.
+
+Alternative not tried: pad elements to 64 bytes (two per line, none
+crossing), at the cost of 8 bytes per element, 14% more element memory. Worth
+comparing only because this prefetch seems to help.
+
+**Results:**
+
+Machine: Apple M4, 10 cores, macOS 26.5.1. 50 clients, 3-byte values, median
+of 5 rounds, the baseline (`435b327`, the previous entry) and the new build
+alternating in the same rounds:
+
+```sh
+scripts/bench.py --servers myredis --baseline <435b327 build>/build/release/myredis
+```
+
+| Keys | Pipeline | Command | req/s before → now | change | min–max overlap | p99 (ms) | CPU code (ns/req) |
+|---|---|---|---|---|---|---|---|
+| 100K | 1 | SET | 38.5K → 38.7K | +0.6% | yes | 1.81 → 1.74 | 1160 → 1160 |
+| 100K | 1 | GET | 38.7K → 38.9K | +0.5% | yes | 1.75 → 1.77 | 1120 → 1120 |
+| 100K | 16 | SET | 574K → 568K | −1.2% | yes | 1.57 → 1.69 | 240 → 227 |
+| 100K | 16 | GET | 541K → 532K | −1.7% | yes | 1.68 → 1.74 | 237 → 220 |
+| 100K | 100 | SET | 2.41M → 2.49M | +3.0% | yes | 4.05 → 4.00 | 191 → 185 |
+| 100K | 100 | GET | 2.62M → 2.66M | +1.2% | yes | 3.78 → 3.71 | 166 → 163 |
+| 1M | 100 | SET | 2.44M → 2.51M | +2.9% | yes | 4.00 → 3.82 | 202 → 191 |
+| 1M | 100 | GET | 2.49M → **2.62M** | **+5.5%** | yes | 3.85 → 3.68 | 194 → **167** |
+| growth run | 16 | SET | 538K → 538K | 0.0% | | max 3.0 → 3.0 | |
+
+**Observations**
+- The gain is where the theory puts it: GET at 1M keys, +5.5% and 14% less
+  CPU per request. GET reads the value and the expiry, the part of the
+  element that lands in the second line. SET gains less (+2.9%, −5% CPU),
+  though it writes the same fields; not explained.
+- At 100K keys everything is in cache, and nothing changes.
+- Not proven: the min–max ranges overlap, mostly because of one slow baseline
+  round at 1M keys (GET 2.15M against 2.49–2.51M for the others). Kept anyway:
+  the direction matches the theory, and nothing got slower.
+- The baseline ran 2.49M GET/s here and 2.66M in the previous entry's run:
+  absolute numbers move between runs, so only the change within a run counts.
+
+**Lessons:**
+- Count before optimizing: the slot-walk idea looked as plausible as the
+  element one, and the measurement ruled it out in one run (2–3% of lookups).
+- A prefetch of the last byte, not of the next line, covers a crossing object
+  only when it crosses.
+- Five rounds can leave a 5% change unproven: one slow round is enough to make
+  the ranges overlap.
+
+**Next steps (problems to solve):**
+- The +5% isn't proven: more rounds would settle it.
+- SET on an existing key still misses on the old value's heap buffer when the
+  value is longer than the 22 bytes of the short-string buffer (not the case
+  with the benchmark's 3-byte values).
+- Every key is hashed twice and its slots walked twice (from the previous
+  entry): no measurable cost so far.

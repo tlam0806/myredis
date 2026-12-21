@@ -24,7 +24,14 @@ void CommandBatch::run_batch(std::span<const Command> commands, std::string& out
     for (std::size_t i = 0; i < commands.size(); ++i) {
         const Command& command = commands[i];
         if (command.size() < 2) continue;
-        store.prefetch_element(hashes_[i]);
+        entries_[i] = store.prefetch_element(hashes_[i]);
+    }
+    for (std::size_t i = 0; i < commands.size(); ++i) {
+        const Command& command = commands[i];
+        if (command.size() < 2) continue;
+        if (entries_[i] != nullptr) {
+            __builtin_prefetch(entries_[i]->value.data());
+        }
     }
     for (std::size_t i = 0; i < commands.size(); ++i) {
         const Command& command = commands[i];

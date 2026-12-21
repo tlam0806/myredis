@@ -92,11 +92,13 @@ public:
 
     // Prefetching (see HashTable): hints that change nothing, for a caller that
     // knows which keys come next. Call hash_of once per key, prefetch_slot early,
-    // prefetch_element later, then the real operation.
+    // prefetch_element later, then the real operation. prefetch_element returns
+    // the entry it found (a hint, valid until the store next changes), so the
+    // caller can prefetch the value's buffer once the entry has arrived.
     using KeyHash = std::uint32_t;
     KeyHash hash_of(std::string_view key) const { return map.hash_of(key); }
     void prefetch_slot(KeyHash hash) const { map.prefetch_slot(hash); }
-    void prefetch_element(KeyHash hash) const { map.prefetch_element(hash); }
+    const Entry* prefetch_element(KeyHash hash) const { return map.prefetch_element(hash); }
 
     // Number of keys held in memory, including expired ones that nobody has
     // looked up since.

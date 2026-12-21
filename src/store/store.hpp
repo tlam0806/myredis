@@ -40,6 +40,10 @@ public:
     struct Entry {
         std::string value;
         TimePoint expires_at = kNever;
+        Entry(std::string_view other_value, TimePoint other_expires_at) :
+            value(std::string(other_value)),
+            expires_at(other_expires_at)
+        {}
     };
 
     // `now` tells the current time. Tests pass a clock they can move by hand.

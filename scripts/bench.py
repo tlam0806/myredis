@@ -9,6 +9,8 @@ Usage (from the project root):
     scripts/bench.py --servers myredis  # measure myredis only
     scripts/bench.py --servers myredis --baseline /path/to/old/myredis
                                         # before/after a change: two builds, alternating
+    scripts/bench.py --value-size 500 --configs 1M:100 --no-growth
+                                        # 500-byte values, one configuration, no growth run
 
 The script starts the servers on their own ports (16380 and 16379, and 16381
 for a --baseline build, so it doesn't touch servers already running), loads
@@ -72,6 +74,7 @@ GROWTH_REQUESTS = 3_000_000
 GROWTH_KEYSPACE = 100_000_000
 GROWTH_PIPELINE = 16
 CLIENTS = 50
+VALUE_SIZE = 3  # bytes per value (redis-benchmark -d); --value-size changes it
 PORTS = {"myredis": 16380, "redis": 16379, "baseline": 16381}
 
 
@@ -150,7 +153,8 @@ def rss_mb(pid):
 def redis_benchmark(port, test, requests, pipeline, keys):
     """One redis-benchmark run. Returns (requests/s, p50 ms, p99 ms, max ms)."""
     cmd = ["redis-benchmark", "-p", str(port), "-t", test, "-n", str(requests),
-           "-P", str(pipeline), "-r", str(keys), "-c", str(CLIENTS), "--csv"]
+           "-P", str(pipeline), "-r", str(keys), "-c", str(CLIENTS), "-d", str(VALUE_SIZE),
+           "--csv"]
     out = subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=True).stdout
     lines = out.splitlines()
     header = next((i for i, line in enumerate(lines) if line.startswith('"test"')), None)
@@ -216,13 +220,13 @@ def growth_runs(commands, names, rounds, scale):
     return results
 
 
-def run_all(procs, names, rounds, scale):
+def run_all(procs, names, rounds, scale, configs):
     results = {}  # (keys, pipeline, command, server) -> list of results, one per round
     memory = {}   # keys -> {server: MB}
-    total = len(CONFIGS) * rounds * len(TESTS) * len(names)
+    total = len(configs) * rounds * len(TESTS) * len(names)
     done = 0
     filled = None
-    for keys, pipeline, requests in CONFIGS:
+    for keys, pipeline, requests in configs:
         requests //= scale
         if keys != filled:
             log(f"Loading {human(keys)} keys...")
@@ -267,7 +271,7 @@ def report(results, memory, names, rounds):
     if "redis" in names:
         version = subprocess.run(["redis-server", "--version"], capture_output=True, text=True).stdout
         print(f"Redis: {version.split('v=')[1].split()[0]}, persistence off")
-    print(f"{CLIENTS} clients, 3-byte values. Each cell is the median of {rounds} rounds.\n")
+    print(f"{CLIENTS} clients, {VALUE_SIZE}-byte values. Each cell is the median of {rounds} rounds.\n")
 
     print("| Keys | Pipeline | Command | Server | requests/s | min–max | p50 (ms) | p99 (ms) "
           "| max (ms) | CPU code (ns/req) | CPU kernel (ns/req) | server CPU |")
@@ -338,6 +342,8 @@ def report_change(results, growth, rounds):
               f"| {pct(med(old, 'rps'), med(new, 'rps'))} | {overlap_text} "
               f"| {med(old, 'p99'):.2f} → {med(new, 'p99'):.2f} "
               f"| {med(old, 'user_ns'):.0f} → {med(new, 'user_ns'):.0f} |")
+    if not growth:
+        return
     old, new = growth["baseline"], growth["myredis"]
     print(f"| growth run | {GROWTH_PIPELINE} | SET "
           f"| {human(med(old, 'rps'))} → {human(med(new, 'rps'))} "
@@ -358,7 +364,25 @@ def main():
     parser.add_argument("--baseline", type=Path,
                         help="another myredis executable, e.g. a build of an older commit, "
                              "measured in the same rounds to compare with --myredis")
+    parser.add_argument("--value-size", type=int, default=3,
+                        help="bytes per value (default: 3, redis-benchmark's default)")
+    parser.add_argument("--configs",
+                        help="only these configurations, as KEYS:PIPELINE, comma-separated "
+                             "(e.g. 1M:100,100K:100; default: all)")
+    parser.add_argument("--no-growth", action="store_true", help="skip the growth run")
     args = parser.parse_args()
+
+    global VALUE_SIZE
+    if args.value_size < 1:
+        die("--value-size must be at least 1")
+    VALUE_SIZE = args.value_size
+    configs = CONFIGS
+    if args.configs:
+        wanted = {c.strip() for c in args.configs.split(",") if c.strip()}
+        configs = [c for c in CONFIGS if f"{human(c[0])}:{c[1]}" in wanted]
+        known = {f"{human(k)}:{pl}" for k, pl, _ in CONFIGS}
+        if unknown := wanted - known:
+            die(f"unknown --configs {', '.join(sorted(unknown))}; known: {', '.join(sorted(known))}")
 
     names = [n.strip() for n in args.servers.split(",") if n.strip()]
     if not names or any(n not in ("myredis", "redis") for n in names):
@@ -392,17 +416,18 @@ def main():
         try:
             for name in names:
                 procs[name] = start_server(name, commands[name])
-            results, memory = run_all(procs, names, rounds, scale)
+            results, memory = run_all(procs, names, rounds, scale, configs)
             stop_servers(procs)
             procs = {}
-            growth = growth_runs(commands, names, rounds, scale)
+            growth = None if args.no_growth else growth_runs(commands, names, rounds, scale)
         except KeyboardInterrupt:
             die("stopped before the end")
         finally:
             stop_servers(procs)
 
     report(results, memory, names, rounds)
-    report_growth(growth, names, rounds, scale)
+    if growth:
+        report_growth(growth, names, rounds, scale)
     if "baseline" in names:
         report_change(results, growth, rounds)
 

@@ -1283,3 +1283,126 @@ scripts/bench.py --servers myredis --baseline <435b327 build>/build/release/myre
   with the benchmark's 3-byte values).
 - Every key is hashed twice and its slots walked twice (from the previous
   entry): no measurable cost so far.
+
+---
+
+## 2026-12-21: Phase 2, SET overwrites a value in place: +20% SET at 1M keys with 23-byte values
+
+**Problem:** every benchmark so far used 3-byte values, which libc++ keeps
+inside the `std::string` itself (up to 22 bytes). Longer values live in a
+separate heap buffer. `bench.py` got `--value-size`, `--configs` and
+`--no-growth` to measure what that costs (myredis alone, 1M keys, pipeline
+100, 5 rounds):
+
+| Value size | GET req/s | GET CPU code (ns) | SET req/s | SET CPU code (ns) | RSS |
+|---|---|---|---|---|---|
+| 3 | 3.30M | 135 | 3.12M | 154 | 72.6 MB |
+| 22 | 3.00M | 146 | 2.89M | 162 | 72.8 MB |
+| **23** | **2.60M** | **206** | **2.23M** | **274** | **103.4 MB** |
+| 64 | 2.50M | 220 | 2.14M | 290 | 150.6 MB |
+| 256 | 1.95M | 256 | 1.85M | 349 | 382.8 MB |
+| 1024 | 0.99M | 366 | 1.06M | 438 | 1389 MB |
+
+- 22 → 23 bytes changes almost nothing but where the bytes live: GET +60 ns
+  (a third dependent miss, on the value's buffer, after the slot and the
+  element), SET +112 ns, and 31 MB more (a 24-byte buffer takes malloc's
+  32-byte block).
+- From 256 bytes on, the kernel time grows (252 → 636 ns per GET at 1024
+  bytes): the cost is moving bytes through the socket, not the lookup.
+
+Why SET paid twice what GET did: it was
+
+```cpp
+*map.try_emplace(key).first = Entry{std::string(value), kNever};
+```
+
+The temporary `std::string(value)` mallocs a new buffer, and moving it into
+the entry frees the old one (cold memory: `free` touches malloc's bookkeeping
+next to it), even though the old buffer had room. One malloc and one free per
+SET, on every overwrite.
+
+**Change:** three attempts.
+1. `entry.value = std::string(value);`: reuses the `Entry`, but the
+   temporary still mallocs and the move still frees. No better.
+2. `entry.value = value;` (assignment from the `string_view`, C++17): copies
+   into the existing buffer when it fits, no malloc, no free. SET +19.6% at
+   1M keys, but RSS +15 MB (102.9 → 118.3 MB): a new key now started as an
+   empty string and grew to 23 bytes, and a growing string reserves room
+   (capacity 47, a 48-byte block) where one built from the bytes gets exactly
+   24 (a 32-byte block).
+3. Kept: build new keys from the bytes, assign into existing ones.
+
+```cpp
+auto [it, inserted] = map.try_emplace(key, value, kNever);
+if (!inserted) {
+    it->value = value;
+    it->expires_at = kNever;
+}
+```
+
+`Entry` got a constructor from `(string_view, TimePoint)`. Without it,
+`Entry(sv, kNever)` doesn't compile: C++20's parentheses on an aggregate
+copy-initialize each member, and `std::string`'s constructor from a
+`string_view` is `explicit`. A member initializer is direct-initialization,
+so the constructor can use it. Passing a `std::string` to `try_emplace`
+instead would also compile, but the argument is built before `try_emplace`
+knows whether the key exists: every overwrite would malloc and free it again.
+
+**Results:**
+
+Machine: Apple M4, 10 cores, macOS 26.5.1. 50 clients, 23-byte values, median
+of 5 rounds, the baseline (`d022b54`, the previous entry) and the new build
+alternating in the same rounds:
+
+```sh
+scripts/bench.py --servers myredis --baseline <d022b54 build>/build/release/myredis \
+    --configs 1M:100,100K:100 --no-growth --value-size 23
+```
+
+| Keys | Command | req/s before → now | change | min–max overlap | p99 (ms) | CPU code (ns/req) |
+|---|---|---|---|---|---|---|
+| 100K | SET | 2.76M → **3.07M** | **+11.2%** | no | 3.49 → 3.19 | 190 → 156 |
+| 100K | GET | 3.27M → 3.26M | −0.1% | yes | 3.00 → 3.01 | 134 → 134 |
+| 1M | SET | 2.25M → **2.68M** | **+19.5%** | no | 4.37 → 3.72 | 271 → **181** |
+| 1M | GET | 2.60M → 2.62M | +0.8% | yes | 3.79 → 3.74 | 202 → 201 |
+
+| RSS after loading | before | attempt 2 | **kept** |
+|---|---|---|---|
+| 100K keys | 13.8 MB | 15.4 MB | **13.8 MB** |
+| 1M keys | 102.9 MB | 118.3 MB | **103.4 MB** |
+
+With 3-byte values (attempt 2, same method) nothing changed: ±2%, overlapping
+ranges, same memory.
+
+**Observations**
+- An overwrite now costs 90 ns less CPU at 1M keys: most of the 112 ns that
+  the heap buffer added to SET was the malloc and the free, not the copy.
+- The gain grows with the table (+11% at 100K keys, +20% at 1M): the old
+  buffer that `free` touched was more often out of cache.
+- GET is unchanged: it never built a string. It still pays its 60 ns for the
+  value's buffer.
+
+**Lessons:**
+- Assign in place, don't build and move. `s = sv` reuses `s`'s buffer;
+  `s = std::string(sv)` always mallocs a new one and frees the old one. A move
+  is cheap next to a copy, but the object it replaces still gets destroyed.
+- A temporary in `x = T(args)` on a hot path is the warning sign: can `x`
+  take `args` directly (`operator=` from a view, `assign`, `emplace`)?
+- Reusing a buffer brings the capacity policy with it: a string that grows
+  reserves room for more growth. Build at the exact size when the size is
+  known, and grow only what already exists.
+- Arguments are evaluated before the call: passing a `std::string` to
+  `try_emplace` pays for it even when the key exists. Pass the view, and let
+  the element's constructor build the string only if it is needed.
+- One changed byte can isolate one cost: 22 → 23 bytes changes only where the
+  value lives.
+
+**Next steps (problems to solve):**
+- GET with a value of 23 bytes or more waits on a third dependent miss, the
+  value's heap buffer, which no prefetch covers: 60 ns per GET at 1M keys.
+- A value of 23 bytes costs 31 bytes of heap on top of the element (a 32-byte
+  malloc block per buffer).
+- An overwrite keeps the old capacity: a key that once held 1 KB and now
+  holds 3 bytes keeps its 1 KB buffer.
+- INCR passes `std::to_string(0)` to `try_emplace`, built on every call even
+  when the key exists (short, so no malloc, but the same pattern).

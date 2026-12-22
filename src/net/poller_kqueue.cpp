@@ -15,38 +15,45 @@ namespace {
 
 constexpr int kMaxBatch = 256;
 
+// wake() uses a user event: not tied to any fd, triggered by another thread
+// with NOTE_TRIGGER. Its ident lives apart from the fds' (a kevent is keyed by
+// ident and filter), so 0 can't clash with fd 0. EV_CLEAR: once reported it
+// resets, and triggers made before the next wait() give one event.
+constexpr uintptr_t kWakeIdent = 0;
+
 [[noreturn]] void fail(const char* what) {
     throw std::system_error(errno, std::generic_category(), what);
-}
-
-// kqueue has one filter per direction. We always register both filters, which
-// keeps add() and modify() identical and makes remove() always valid. Read is
-// level-triggered and toggled with EV_ENABLE / EV_DISABLE.
-void set_filters(int kq, int fd, bool want_read, bool want_write) {
-    struct kevent changes[2];
-    EV_SET(&changes[0], fd, EVFILT_READ, EV_ADD | (want_read ? EV_ENABLE : EV_DISABLE), 0, 0,
-           nullptr);
-    // Write is edge-triggered and always on: kqueue reports it only when a full
-    // socket gets room again, so it never needs toggling.
-    (void)want_write;
-    EV_SET(&changes[1], fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, nullptr);
-    if (::kevent(kq, changes, 2, nullptr, 0, nullptr) < 0) fail("kevent(add)");
 }
 
 }  // namespace
 
 Poller::Poller() : fd_(::kqueue()) {
     if (fd_ < 0) fail("kqueue");
+    struct kevent change;
+    EV_SET(&change, kWakeIdent, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+    if (::kevent(fd_, &change, 1, nullptr, 0, nullptr) < 0) {
+        ::close(fd_);
+        fail("kevent(user)");
+    }
 }
 
 Poller::~Poller() { ::close(fd_); }
 
-void Poller::add(int fd, bool want_read, bool want_write) {
-    set_filters(fd_, fd, want_read, want_write);
+// kqueue has one filter per direction, so each has its own mode: read is
+// level-triggered, write is edge-triggered (EV_CLEAR).
+void Poller::add(int fd) {
+    struct kevent changes[2];
+    EV_SET(&changes[0], fd, EVFILT_READ, EV_ADD, 0, 0, nullptr);
+    EV_SET(&changes[1], fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+    if (::kevent(fd_, changes, 2, nullptr, 0, nullptr) < 0) fail("kevent(add)");
 }
 
-void Poller::modify(int fd, bool want_read, bool want_write) {
-    set_filters(fd_, fd, want_read, want_write);
+void Poller::stop_reading(int fd) {
+    // Disabled, not deleted: remove() stops at its first error, so a missing
+    // read filter would make it leave the write filter behind.
+    struct kevent change;
+    EV_SET(&change, fd, EVFILT_READ, EV_DISABLE, 0, 0, nullptr);
+    if (::kevent(fd_, &change, 1, nullptr, 0, nullptr) < 0) fail("kevent(stop_reading)");
 }
 
 void Poller::remove(int fd) {
@@ -56,6 +63,12 @@ void Poller::remove(int fd) {
     // Errors are ignored: close() also drops the filters, so there is nothing
     // useful to do if they are already gone.
     (void)::kevent(fd_, changes, 2, nullptr, 0, nullptr);
+}
+
+void Poller::wake() {
+    struct kevent change;
+    EV_SET(&change, kWakeIdent, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+    if (::kevent(fd_, &change, 1, nullptr, 0, nullptr) < 0) fail("kevent(trigger)");
 }
 
 int Poller::wait(std::span<Event> out, int timeout_ms) {
@@ -78,6 +91,10 @@ int Poller::wait(std::span<Event> out, int timeout_ms) {
     }
     for (int i = 0; i < n; ++i) {
         const struct kevent& k = evs[i];
+        if (k.filter == EVFILT_USER) {
+            out[i] = Event{.fd = -1, .woken = true};
+            continue;
+        }
         // EV_EOF on the read filter is reported as readable: read() returns 0
         // and the caller closes the connection.
         out[i] = Event{

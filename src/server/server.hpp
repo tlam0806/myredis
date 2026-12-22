@@ -14,9 +14,10 @@ namespace myredis {
 struct Connection {
     std::string in;   // received bytes not yet consumed by the parser
     std::string out;  // reply bytes not yet written to the socket
-    bool want_read = true;
     // No more input will be handled; close as soon as `out` has been sent.
     bool closing = false;
+    // stop_reading() was called: it is a system call, so only do it once.
+    bool reading_stopped = false;
 };
 
 // Single-threaded event loop (phase 1). In phase 3 there will be one of these

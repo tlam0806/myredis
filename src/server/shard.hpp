@@ -37,9 +37,17 @@ namespace myredis {
 //    notify() that comes while it is deciding to sleep.
 //  - stop() makes run() return, even if it is asleep.
 //
-// Not decided yet (later steps): how the shard wakes a client thread that is
-// asleep in kevent when it pushes a reply, and grouping requests for
-// prefetching (CommandBatch).
+// Waking a client thread (step 2):
+//  - A client thread sleeps in kevent, not on this shard. Whoever wires the
+//    threads sets each lane's on_reply to wake that lane's client thread
+//    (ClientThread::wake()).
+//  - run_once() calls a lane's on_reply (if set) after pushing replies to that
+//    lane, before it returns. Not for a lane it pushed nothing to.
+//  - A lane whose reply queue is full is skipped; if nothing else is left the
+//    shard goes to sleep. Only a notify() wakes it again, so whoever makes
+//    room in a full reply queue must make sure one comes.
+//
+// Not decided yet: grouping requests for prefetching (CommandBatch).
 class Shard {
 public:
     static constexpr std::size_t kQueueCapacity = 1024;
@@ -49,6 +57,9 @@ public:
     struct Lane {
         RequestQueue requests;
         ReplyQueue replies;
+        // Called on the shard thread after replies were pushed to this lane.
+        // Set before the shard thread starts, never changed after.
+        std::function<void()> on_reply;
     };
 
     // `lanes`: the number of client threads. `now`: the store's clock, for

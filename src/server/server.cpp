@@ -13,7 +13,7 @@ namespace myredis {
 
 Server::Server(uint16_t port)
     : listen_fd_(net::listen_tcp(port)), port_(net::local_port(listen_fd_)) {
-    poller_.add(listen_fd_, /*want_read=*/true, /*want_write=*/false);
+    poller_.add(listen_fd_);
 }
 
 Server::~Server() {
@@ -53,7 +53,7 @@ void Server::accept_all() {
         }
         net::set_nonblocking(fd);
         net::set_nodelay(fd);
-        poller_.add(fd, /*want_read=*/true, /*want_write=*/false);
+        poller_.add(fd);
         conns_.emplace(fd, Connection{});
     }
 }
@@ -107,10 +107,9 @@ bool Server::on_readable(int fd, Connection& c) {
 //    rest in c.out and let the poller tell us when to continue; never block or
 //    retry in a loop, other clients are waiting.
 //  - c.closing and nothing left to send: close.
-//  - Write interest is never touched: on kqueue the write filter is
-//    edge-triggered and always on (see poller.hpp), so the next writable
-//    event, once the socket has room, sends what is left. Only read interest
-//    changes (off once closing), and modify() runs only when it does.
+//  - Writable events are always on and edge-triggered (see poller.hpp), so
+//    the next one, once the socket has room, sends what is left. Readable
+//    events are turned off, once, when closing.
 bool Server::flush(int fd, Connection& c) {
     while (c.out.size()) {
         ssize_t n = write(fd, c.out.data(), c.out.size());
@@ -125,13 +124,9 @@ bool Server::flush(int fd, Connection& c) {
         close_conn(fd);
         return false;
     }
-    // Compute the interest first and compare it with what the poller has:
-    // each modify() is a system call (kevent / epoll_ctl), and most batches
-    // change nothing.
-    const bool want_read = !c.closing;
-    if (want_read != c.want_read) {
-        poller_.modify(fd, want_read, false);
-        c.want_read = want_read;
+    if (c.closing && !c.reading_stopped) {
+        poller_.stop_reading(fd);
+        c.reading_stopped = true;
     }
     return true;
 }

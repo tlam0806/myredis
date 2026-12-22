@@ -4,6 +4,8 @@
 #include <unistd.h>
 
 #include <array>
+#include <chrono>
+#include <thread>
 
 #include "net/poller.hpp"
 
@@ -40,7 +42,7 @@ void consume_initial_writable(Poller& p, int fd) {
 TEST(Poller, TimesOutWhenNothingIsReady) {
     Poller p;
     SocketPair s;
-    p.add(s.a, /*want_read=*/true, /*want_write=*/false);
+    p.add(s.a);
     consume_initial_writable(p, s.a);
     std::array<Event, 8> ev;
     EXPECT_EQ(p.wait(ev, 10), 0);
@@ -49,7 +51,7 @@ TEST(Poller, TimesOutWhenNothingIsReady) {
 TEST(Poller, ReportsReadable) {
     Poller p;
     SocketPair s;
-    p.add(s.a, true, false);
+    p.add(s.a);
     consume_initial_writable(p, s.a);
     ASSERT_EQ(::write(s.b, "x", 1), 1);
 
@@ -63,7 +65,7 @@ TEST(Poller, ReportsReadable) {
 TEST(Poller, ReadableIsLevelTriggered) {
     Poller p;
     SocketPair s;
-    p.add(s.a, true, false);
+    p.add(s.a);
     consume_initial_writable(p, s.a);
     ASSERT_EQ(::write(s.b, "x", 1), 1);
 
@@ -78,7 +80,7 @@ TEST(Poller, ReadableIsLevelTriggered) {
 TEST(Poller, WritableIsReportedOnceAfterAdd) {
     Poller p;
     SocketPair s;
-    p.add(s.a, false, false);
+    p.add(s.a);
     consume_initial_writable(p, s.a);
 
     // Still writable, but no new edge, so no new event.
@@ -90,7 +92,7 @@ TEST(Poller, WritableIsReportedWhenAFullSocketGetsRoom) {
     Poller p;
     SocketPair s;
     ASSERT_EQ(::fcntl(s.a, F_SETFL, O_NONBLOCK), 0);
-    p.add(s.a, false, false);
+    p.add(s.a);
     consume_initial_writable(p, s.a);
 
     // Fill the socket until the kernel refuses more.
@@ -121,7 +123,7 @@ TEST(Poller, WritableIsReportedWhenAFullSocketGetsRoom) {
 TEST(Poller, ReportsPeerCloseAsReadable) {
     Poller p;
     SocketPair s;
-    p.add(s.a, true, false);
+    p.add(s.a);
     consume_initial_writable(p, s.a);
     ::shutdown(s.b, SHUT_WR);
 
@@ -135,9 +137,107 @@ TEST(Poller, ReportsPeerCloseAsReadable) {
 TEST(Poller, RemoveStopsEvents) {
     Poller p;
     SocketPair s;
-    p.add(s.a, true, false);
+    p.add(s.a);
     p.remove(s.a);
     ASSERT_EQ(::write(s.b, "x", 1), 1);
     std::array<Event, 8> ev;
     EXPECT_EQ(p.wait(ev, 10), 0);
+}
+
+TEST(Poller, WakeFromAnotherThreadEndsAWait) {
+    Poller p;
+    std::thread waker([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        p.wake();
+    });
+    std::array<Event, 8> ev;
+    const int n = p.wait(ev, 2000);
+    waker.join();
+    ASSERT_EQ(n, 1);
+    EXPECT_TRUE(ev[0].woken);
+    EXPECT_EQ(ev[0].fd, -1);
+    EXPECT_FALSE(ev[0].readable);
+    EXPECT_FALSE(ev[0].writable);
+}
+
+TEST(Poller, WakeBeforeWaitIsNotLost) {
+    Poller p;
+    p.wake();  // nobody is waiting yet
+    std::array<Event, 8> ev;
+    ASSERT_EQ(p.wait(ev, 1000), 1);
+    EXPECT_TRUE(ev[0].woken);
+}
+
+TEST(Poller, SeveralWakesGiveOneEvent) {
+    Poller p;
+    p.wake();
+    p.wake();
+    p.wake();
+    std::array<Event, 8> ev;
+    ASSERT_EQ(p.wait(ev, 1000), 1);
+    EXPECT_TRUE(ev[0].woken);
+    EXPECT_EQ(p.wait(ev, 10), 0);  // reported once, then reset
+}
+
+TEST(Poller, WakeComesWithSocketEvents) {
+    Poller p;
+    SocketPair s;
+    p.add(s.a);
+    consume_initial_writable(p, s.a);
+    ASSERT_EQ(::write(s.b, "x", 1), 1);
+    p.wake();
+
+    std::array<Event, 8> ev;
+    ASSERT_EQ(p.wait(ev, 1000), 2);
+    const bool first_is_wake = ev[0].woken;
+    const Event& sock = first_is_wake ? ev[1] : ev[0];
+    const Event& wake = first_is_wake ? ev[0] : ev[1];
+    EXPECT_TRUE(wake.woken);
+    EXPECT_EQ(sock.fd, s.a);
+    EXPECT_TRUE(sock.readable);
+    EXPECT_FALSE(sock.woken);
+}
+
+TEST(Poller, StopReadingSilencesDataAndPeerClose) {
+    Poller p;
+    SocketPair s;
+    p.add(s.a);
+    consume_initial_writable(p, s.a);
+    p.stop_reading(s.a);
+    ASSERT_EQ(::write(s.b, "x", 1), 1);
+    ::shutdown(s.b, SHUT_WR);
+
+    std::array<Event, 8> ev;
+    EXPECT_EQ(p.wait(ev, 10), 0);
+}
+
+TEST(Poller, StopReadingKeepsWritableEvents) {
+    Poller p;
+    SocketPair s;
+    p.add(s.a);
+    p.stop_reading(s.a);
+    consume_initial_writable(p, s.a);
+}
+
+TEST(Poller, RemoveAfterStopReadingStopsWritableEvents) {
+    Poller p;
+    SocketPair s;
+    p.add(s.a);
+    p.stop_reading(s.a);
+    p.remove(s.a);  // before the initial writable event was taken
+
+    std::array<Event, 8> ev;
+    EXPECT_EQ(p.wait(ev, 10), 0);
+}
+
+TEST(Poller, RemovingTwiceDoesNothing) {
+    Poller p;
+    SocketPair s;
+    p.add(s.a);
+    p.remove(s.a);
+    EXPECT_NO_THROW(p.remove(s.a));
+
+    ASSERT_EQ(::write(s.b, "x", 1), 1);
+    std::array<Event, 8> ev;
+    EXPECT_EQ(p.wait(ev, 10), 0);  // still removed
 }

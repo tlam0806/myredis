@@ -22,6 +22,9 @@ namespace myredis {
 // and the caller should flush it and close the connection.
 bool handle_input(std::string& in, std::string& out, Store& store);
 
+// Whether a client's command name (any case) is `upper` (upper case).
+bool is_command(std::string_view name, std::string_view upper);
+
 // Runs one parsed command (`args[0]` is its name, `args` is not empty) and
 // appends its reply to `out`. Unknown commands and wrong numbers of arguments
 // get an error reply. Used by handle_input and CommandBatch.

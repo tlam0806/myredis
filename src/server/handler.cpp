@@ -10,7 +10,10 @@
 
 namespace myredis {
 
-
+bool is_command(std::string_view name, std::string_view upper) {
+    return std::equal(name.begin(), name.end(), upper.begin(), upper.end(),
+                      [](unsigned char a, unsigned char b) { return std::toupper(a) == b; });
+}
 
 namespace {
 
@@ -18,11 +21,6 @@ void reply_wrong_args(std::string& out, std::string_view cmd) {
     out += "-ERR wrong number of arguments for '";
     out += cmd;
     out += "' command\r\n";
-}
-
-bool is_command(std::string_view name, std::string_view upper) {
-    return std::equal(name.begin(), name.end(), upper.begin(), upper.end(),
-                      [](unsigned char a, unsigned char b) { return std::toupper(a) == b; });
 }
 
 void reply_bulk(std::string& out, std::string_view msg) {

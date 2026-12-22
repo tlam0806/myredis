@@ -186,6 +186,47 @@ TEST(Shard, FullReplyQueueNeitherBlocksNorDropsAndOtherLanesGoOn) {
     }
 }
 
+TEST(Shard, CallsOnReplyOfTheLanesItAnswered) {
+    Fixture f(3);
+    int calls[3] = {0, 0, 0};
+    for (int i = 0; i < 3; ++i) f.shard.lane(i).on_reply = [&calls, i] { ++calls[i]; };
+
+    EXPECT_EQ(f.shard.run_once(), 0u);
+    EXPECT_EQ(calls[0] + calls[1] + calls[2], 0) << "called with nothing pushed";
+
+    // Lanes 0 and 2 get requests, lane 1 doesn't.
+    ASSERT_TRUE(f.shard.lane(0).requests.try_push(request(1, 0, {"PING"})));
+    ASSERT_TRUE(f.shard.lane(2).requests.try_push(request(2, 0, {"PING"})));
+    ASSERT_TRUE(f.shard.lane(2).requests.try_push(request(2, 1, {"PING"})));
+    drain(f.shard);
+
+    EXPECT_GE(calls[0], 1);
+    EXPECT_EQ(calls[1], 0) << "lane 1 got no reply";
+    EXPECT_GE(calls[2], 1);
+}
+
+TEST(Shard, OnReplyRunsAfterTheRepliesArePushed) {
+    // The client thread on_reply wakes looks for replies right away: they
+    // must already be in the queue when it is called.
+    Fixture f(1);
+    int calls = 0;
+    bool empty_when_called = false;
+    f.shard.lane(0).on_reply = [&] {
+        ++calls;
+        if (f.shard.lane(0).replies.empty()) empty_when_called = true;
+    };
+    ASSERT_TRUE(f.shard.lane(0).requests.try_push(request(1, 0, {"PING"})));
+    drain(f.shard);
+    EXPECT_GE(calls, 1);
+    EXPECT_FALSE(empty_when_called);
+}
+
+TEST(Shard, NoOnReplyIsFine) {
+    Fixture f(1);  // on_reply left empty: tests and lanes not wired yet
+    ASSERT_TRUE(f.shard.lane(0).requests.try_push(request(1, 0, {"PING"})));
+    EXPECT_EQ(drain(f.shard), 1u);
+}
+
 // ---- run() on its own thread ---------------------------------------------
 
 namespace {

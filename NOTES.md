@@ -1606,3 +1606,75 @@ Steps 2 and 3 (baseline: `05d24f9` plus step 1):
 - The epoll backend still uses `want_write`, but `flush` now always passes
   `false`: on Linux, a reply that doesn't fit in the socket is never sent.
   Only the macOS build is correct.
+
+---
+
+## 2026-12-24: Phase 3, how `ThreadedServer` holds objects that can't be moved or aren't ready yet
+
+**Problem:** `ThreadedServer` owns the shards, the client threads and the
+acceptor, but plain members don't work:
+- `std::vector<Shard>` doesn't compile. A `Shard` can't be copied or moved (it
+  holds a mutex, and client threads keep its address), and `emplace_back`
+  contains the code that moves the elements to a bigger block. `reserve()`
+  doesn't help: that code must compile even if it never runs. `ClientThread`
+  has the same problem.
+- `Acceptor acceptor_` is created before the constructor's body runs, but it
+  needs pointers to client threads that the body creates.
+
+**Options:**
+
+| | Can't be moved | Not ready yet |
+|---|---|---|
+| `std::unique_ptr<T>` | yes: a vector moves only the pointers | yes: starts empty |
+| `std::deque<T>` | yes: `emplace_back` adds a block and never moves elements | no |
+| `std::optional<T>` | no: a vector would still have to move it | yes: starts empty, no separate allocation |
+| default constructor + `init()` | yes, with `vector<T> v(n)` | yes, but an object can exist unready, and `init()` can be forgotten |
+
+Speed doesn't matter here: a few objects, created once at startup.
+
+**Lessons:**
+- Reasons to use `unique_ptr`: create the object later, keep an object that
+  can't be moved in a vector, let it outlive the function that made it, or
+  choose its type at run time (a pointer to a base class).
+- If creating it later is the only reason, `std::optional` says it more
+  precisely.
+- Both can be empty, and using an empty one is undefined behavior. When a
+  member can be built in the initializer list, build it there.
+- Members are initialized in the order they are declared, not the order of the
+  initializer list, and destroyed in the reverse order.
+- One owner, many borrowers: `ThreadedServer` owns the objects, everyone else
+  keeps plain pointers. That is safe only because every thread is joined
+  before anything is destroyed.
+
+---
+
+## 2026-12-24: Phase 3, a tricky bug avoided: a signal handler that takes a lock can deadlock with its own thread
+
+**Problem:** Ctrl-C calls `ThreadedServer::stop()` from a signal handler. The
+handler interrupts any thread: we can't control which one, or what it was
+doing. Suppose `stop()` also called `Shard::stop()`, which takes the shard's
+mutex:
+
+1. A client thread is inside `Shard::notify()` and holds the mutex.
+2. Ctrl-C: the handler runs **on that same thread**, which is paused.
+3. The handler calls `Shard::stop()` and waits for the mutex.
+4. Only the paused thread can release it, and it can't continue until the
+   handler returns. Deadlock: one thread waits for itself, and the server
+   never stops.
+
+It is tricky because it needs Ctrl-C to land in the few nanoseconds where the
+mutex is held, so tests would almost never show it. We found it by reasoning,
+before writing the code.
+
+**Change:**
+- `ThreadedServer::stop()` only makes the acceptor's `run()` return, by
+  setting an atomic flag.
+- The destructor stops the client threads and the shards, then joins every
+  thread. It is normal code on the main thread and interrupts nobody: a thread
+  that holds the lock keeps running and soon releases it.
+
+**Lessons:**
+- In a signal handler: no locks, no memory allocation, no `join()`. Setting a
+  lock-free atomic flag is fine.
+- `stop()` asks a thread to finish; `join()` waits until it has. Every join
+  comes before anything the threads use is destroyed.

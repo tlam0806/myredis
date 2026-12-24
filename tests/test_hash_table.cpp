@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <random>
 #include <string>
@@ -649,16 +651,26 @@ TEST(HashTable, LargeTablesWorkLikeSmallOnes) {
 // quarantine), so this fails until the big arrays come from mmap and go back
 // with munmap. glibc on Linux already returns large blocks, so there it can
 // pass before that change in a build without ASan.
+//
+// Measured in a fresh process (a "threadsafe" death test starts the test
+// binary again for this test only): here, the OS may take back memory freed by
+// earlier tests in the middle of the measurement.
 TEST(HashTable, GivesTheMemoryOfLargeTablesBackToTheOs) {
-    const std::size_t before = os_memory_bytes();
-    {
-        HashTable<int, int> t;
-        for (int k = 0; k < 1'000'000; ++k) t.try_emplace(k, k);
-        const std::size_t grown = os_memory_bytes();
-        ASSERT_GT(grown, before + 20 * kMiB) << "the test needs a table that really uses memory";
-    }
-    const std::size_t after = os_memory_bytes();
-    EXPECT_LT(after, before + 8 * kMiB)
-        << "the process still holds " << (after - before) / kMiB
-        << " MiB more than before the table existed: freed arrays stayed in malloc";
+    const auto measure = [] {
+        const std::size_t before = os_memory_bytes();
+        std::size_t grown = 0;
+        {
+            HashTable<int, int> t;
+            for (int k = 0; k < 1'000'000; ++k) t.try_emplace(k, k);
+            grown = os_memory_bytes();
+        }
+        const std::size_t after = os_memory_bytes();
+        std::fprintf(stderr, "MiB before %zu, with the table %zu, after %zu\n", before / kMiB,
+                     grown / kMiB, after / kMiB);
+        if (grown <= before + 20 * kMiB) std::_Exit(2);  // the table must really use memory
+        if (after >= before + 8 * kMiB) std::_Exit(1);   // freed arrays stayed in malloc
+        std::_Exit(0);
+    };
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(measure(), testing::ExitedWithCode(0), "");
 }

@@ -46,6 +46,7 @@ import argparse
 import csv
 import os
 import platform
+import shlex
 import shutil
 import socket
 import statistics
@@ -364,6 +365,10 @@ def main():
     parser.add_argument("--baseline", type=Path,
                         help="another myredis executable, e.g. a build of an older commit, "
                              "measured in the same rounds to compare with --myredis")
+    parser.add_argument("--myredis-args", default="",
+                        help='options for myredis, e.g. --myredis-args="--shards 4"')
+    parser.add_argument("--baseline-args", default="",
+                        help='options for the baseline, e.g. --baseline-args=--single')
     parser.add_argument("--value-size", type=int, default=3,
                         help="bytes per value (default: 3, redis-benchmark's default)")
     parser.add_argument("--configs",
@@ -407,8 +412,10 @@ def main():
 
     with tempfile.TemporaryDirectory() as tmp:
         commands = {
-            "myredis": [str(args.myredis), "--port", str(PORTS["myredis"])],
-            "baseline": [str(args.baseline), "--port", str(PORTS["baseline"])],
+            "myredis": [str(args.myredis), "--port", str(PORTS["myredis"]),
+                        *shlex.split(args.myredis_args)],
+            "baseline": [str(args.baseline), "--port", str(PORTS["baseline"]),
+                         *shlex.split(args.baseline_args)],
             "redis": ["redis-server", "--port", str(PORTS["redis"]), "--bind", "127.0.0.1",
                       "--save", "", "--appendonly", "no", "--dir", tmp],
         }

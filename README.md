@@ -22,8 +22,10 @@ cmake --preset asan    && cmake --build --preset asan    && ctest --preset asan 
 cmake --preset tsan    && cmake --build --preset tsan    && ctest --preset tsan   # ThreadSanitizer
 cmake --preset release && cmake --build --preset release                          # benchmark/profiling
 
-./build/release/myredis              # listens on 127.0.0.1:6380
-redis-cli -p 6380 ping               # replies "ERR not implemented yet" until phase 1 is done
+./build/release/myredis              # listens on 127.0.0.1:6380, 2 shards and 2 client threads
+./build/release/myredis --shards 4 --client-threads 4
+./build/release/myredis --single     # the single-threaded server of phase 2
+redis-cli -p 6380 ping
 ./build/release/myredis_bench        # micro-benchmark (baseline std::unordered_map)
 ./build/release/myredis_bench_memory # memory used by Store with 1M keys (a few seconds)
 scripts/bench_vs_redis.sh            # compare with real Redis (once GET/SET exist)
@@ -36,12 +38,16 @@ The default port is 6380, so it can run next to real Redis on 6379.
 
 ```
 src/
-  main.cpp                 entry point, --port, handles SIGINT/SIGTERM
+  main.cpp                 entry point, options, handles SIGINT/SIGTERM
   net/poller.hpp           event loop interface
   net/poller_kqueue.cpp    macOS backend
   net/poller_epoll.cpp     Linux backend
   net/socket.{hpp,cpp}     listen / non-blocking / TCP_NODELAY
-  server/server.{hpp,cpp}  event loop: accept, read, write, connection management
+  server/server.{hpp,cpp}  single-threaded server: accept, read, write, run commands
+  server/threaded_server.* multithreaded server: owns and wires the three below
+  server/acceptor.*        accepts connections, spreads them over the client threads
+  server/client_thread.*   reads commands, sends them to the shards, writes replies in order
+  server/shard.*           owns part of the keys, runs the commands on them
   server/handler.{hpp,cpp} ← phase 1 starts here: RESP parser + commands
 tests/                     GoogleTest (poller, end-to-end smoke test over TCP)
 bench/                     Google Benchmark

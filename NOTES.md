@@ -1727,3 +1727,53 @@ Against `--single` in a separate run it is still behind: GET 2.88M vs 3.23M
 while the shards sleep 39% of the time. About 22% of a client thread is
 `write()`, and 15% is moving memory, probably mostly the erase from the input
 buffer after every command.
+
+## 2026-12-24: Phase 3, one erase and one notify per input: +8% GET at pipeline 100, level with the single-threaded server
+
+**Problem:** the client threads were the bottleneck. For every command,
+`dispatch` erased it from the front of the input buffer (moving all the
+remaining bytes: about 14% of the thread's time) and called `Shard::notify()`,
+which takes the shard's mutex (about 9%).
+
+**Change:**
+- `dispatch_impl` walks a `string_view` over the input and returns what is left;
+  `dispatch` stores it back once. Whatever way the loop ends, the consumed bytes
+  are removed.
+- `dispatch_impl` marks the shards it pushed to; `dispatch` notifies each of
+  them once, after the pushes.
+
+**Result** (50 clients, 100K keys, pipeline 100, 2 shards + 2 client threads,
+median of 5 alternating rounds, Apple M4; a background process used one core):
+
+| Command | before | after | change |
+|---|---|---|---|
+| GET | 3.04M (2.87–3.21) | 3.27M (3.14–3.46) | +8% |
+| SET | 2.81M (2.70–2.98) | 3.07M (2.96–3.29) | +9% |
+
+Pipeline 1: about the same. Against `--single` in a separate run: GET 3.16M vs
+3.24M (-2%), SET 2.93M vs 3.12M (-6%); GET p99 2.06 vs 2.45 ms. redis-benchmark
+used 99% of a core there. With 2 client threads GET was -3% and SET +10%, with
+overlapping ranges: a tie.
+
+**The first half alone didn't help.** With only the erase fixed, GET was at -5%
+(ranges overlap). The profile showed why: the client threads now spent 17-18% in
+`notify()`, 10% asleep waiting for the mutex. Most likely, faster pushes meant
+more notifies, and more collisions with a shard going to sleep. After the
+second half, notify and its lock take 1-2%.
+
+**Bugs on the way:**
+- Early `return`s that skipped the erase: the same commands ran again, forever.
+- `buffer = rest` right after parsing: when the request queue was full, the
+  command was dropped without an error. Only a test that counts INCRs saw it.
+- `should_notify_(shards.size())` in the constructor, after `shards` had been
+  moved into `shards_`: size 0, then a segfault.
+
+**Lessons:**
+- "At most 1 / (1 - 0.14)" assumes that the other costs stay the same. With
+  threads they may not: measure after every change.
+- With `--threads`, redis-benchmark appears to measure time in 0.25 s steps:
+  short runs all gave exactly 2.86M. Use runs of several seconds.
+
+**Next problem:** the tie costs about 3 cores instead of 1. A GET takes about
+730 ns of CPU in our code, against 132 ns with `--single`: the price of passing
+it between threads (copied strings, allocations, queues, reorder buffer).

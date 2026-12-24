@@ -33,7 +33,9 @@ inline constexpr std::string_view kCrossShardError =
 //    parses complete commands from the connection's input;
 //  - gives each command the connection's next sequence number and sends it,
 //    as a Request that owns its bytes, to the shard that owns its key, on
-//    lane `index` of that shard, then notifies that shard;
+//    lane `index` of that shard. Notifying takes the shard's lock, so each
+//    shard that got commands is notified once, after the whole input is
+//    dispatched, not once per command;
 //  - collects the replies from its lane of every shard, and writes them to
 //    the socket in sequence order, whatever order the shards answered in.
 //
@@ -95,7 +97,7 @@ private:
         ReorderBuffer replies{kMaxInFlight};
         bool stop_read = false;
         bool stop_write = false;
-        bool queued = false;  // its fd is in to_visit_
+        bool visit_marked = false;  // its fd is in to_visit_
     };
 
     void read_socket(int fd, Connection& c);
@@ -112,13 +114,18 @@ private:
 
     void close_conn(int fd);
 
+    // Sends the complete commands in c.in to the shards, removes them from c.in,
+    // and notifies the shards that got some.
     void dispatch(int fd, Connection& c);
+    // The loop of dispatch(). Returns what is left of c.in, as a view into it:
+    // a command counts as consumed only once it is answered or pushed.
+    std::string_view dispatch_impl(int fd, Connection& c);
 
     void drain_replies();
 
     void close_if_done(int fd, Connection& c);
 
-    void enqueue(int fd, Connection& c);
+    void visit_later(int fd, Connection& c);
 
     std::size_t index_;
     std::vector<Shard*> shards_;
@@ -131,6 +138,9 @@ private:
     // a reply, or have commands that didn't fit.
     std::vector<int> to_visit_;
     std::vector<int> visiting_;  // the ones being visited in this pass
+    // By shard: got a command since its last notify(). Sized from shards_, so it
+    // must be declared after it.
+    std::vector<bool> should_notify_;
 };
 
 }  // namespace myredis

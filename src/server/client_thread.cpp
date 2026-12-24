@@ -12,7 +12,6 @@
 #include <utility>
 #include <vector>
 
-#include "net/socket.hpp"
 #include "protocol/resp.hpp"
 #include "server/handler.hpp"
 
@@ -65,8 +64,6 @@ void ClientThread::run() {
         while (true) {
             int fd;
             if (!new_connections_.try_pop(fd)) break;
-            net::set_nonblocking(fd);
-            net::set_nodelay(fd);
             poller_.add(fd);
             conns_.emplace(fd, Connection{});
         }

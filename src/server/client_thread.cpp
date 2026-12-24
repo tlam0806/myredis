@@ -39,7 +39,7 @@ std::optional<std::string_view> local_reply(const std::vector<std::string_view>&
 }  // namespace
 
 ClientThread::ClientThread(std::size_t index, std::vector<Shard*> shards)
-    : index_(index), shards_(std::move(shards)) {}
+    : index_(index), shards_(std::move(shards)), should_notify_(shards_.size(), false) {}
 
 ClientThread::~ClientThread() {
     // Handed over, but never picked up by run().
@@ -74,7 +74,7 @@ void ClientThread::run() {
             auto it = conns_.find(fd);
             if (it == conns_.end()) continue;
             Connection& conn = it->second;
-            conn.queued = false;
+            conn.visit_marked = false;
             dispatch(fd, conn);
             write_socket(fd, conn);
             close_if_done(fd, conn);
@@ -97,9 +97,9 @@ void ClientThread::run() {
     }
 }
 
-void ClientThread::enqueue(int fd, Connection& c) {
-    if (c.queued) return;
-    c.queued = true;
+void ClientThread::visit_later(int fd, Connection& c) {
+    if (c.visit_marked) return;
+    c.visit_marked = true;
     to_visit_.push_back(fd);
 }
 
@@ -168,29 +168,40 @@ void ClientThread::close_conn(int fd) {
 }
 
 void ClientThread::close_if_done(int fd, Connection& c) {
-    if (c.stop_read && c.out.empty() && c.replies.empty() && !c.queued) {
+    if (c.stop_read && c.out.empty() && c.replies.empty() && !c.visit_marked) {
         close_conn(fd);
         return;
     }
-    if (c.stop_write && c.replies.empty() && !c.queued) {
+    if (c.stop_write && c.replies.empty() && !c.visit_marked) {
         close_conn(fd);
         return;
     }
 }
 
 void ClientThread::dispatch(int fd, Connection& c) {
-    while (c.in.size()) {
+    c.in = dispatch_impl(fd, c);
+    for (std::size_t index = 0; index < shards_.size(); ++index) {
+        if (should_notify_[index]) {
+            should_notify_[index] = false;
+            shards_[index]->notify();
+        }
+    }
+}
+
+std::string_view ClientThread::dispatch_impl(int fd, Connection& c) {
+    std::string_view buffer = c.in;
+    while (buffer.size()) {
         c.replies.drain(c.out);
         if (c.replies.full()) {
-            enqueue(fd, c);
-            return;
+            visit_later(fd, c);
+            return buffer;
         }
-        resp::ParseResult parse_result = resp::parse_command(c.in);
+        resp::ParseResult parse_result = resp::parse_command(buffer);
         if (auto* error = std::get_if<resp::ProtocolError>(&parse_result)) {
             c.replies.put(c.replies.reserve(), "-ERR " + std::string(error->reason) + "\r\n");
-            c.in.clear();
+            buffer = "";
             stop_reading(fd, c);
-            return; 
+            return buffer;
         }
         if (std::holds_alternative<resp::Incomplete>(parse_result)) {
             break;
@@ -198,14 +209,15 @@ void ClientThread::dispatch(int fd, Connection& c) {
         auto& [args, rest] = std::get<resp::Command>(parse_result);
         if (auto reply = local_reply(args, shards_.size())) {
             c.replies.put(c.replies.reserve(), std::string(*reply));
-            c.in.erase(0, c.in.size() - rest.size());
+            buffer = rest;
             continue;
         }
-        Shard* shard = args.size() < 2 ? shards_[0] : shards_[shard_of(args[1], shards_.size())];
+        const std::size_t shard_index = args.size() < 2 ? 0 : shard_of(args[1], shards_.size());
+        Shard* shard = shards_[shard_index];
         Shard::Lane& lane = shard->lane(index_);
         if (lane.requests.full()) {
-            enqueue(fd, c);
-            return;
+            visit_later(fd, c);
+            return buffer;
         }
         Request req;
         req.conn = fd;
@@ -213,9 +225,10 @@ void ClientThread::dispatch(int fd, Connection& c) {
         req.args.assign(args.begin(), args.end());   // string_view → string, copies the bytes
         [[maybe_unused]] const bool pushed = lane.requests.try_push(std::move(req));
         assert(pushed);
-        shard->notify();
-        c.in.erase(0, c.in.size() - rest.size());
+        should_notify_[shard_index] = true;
+        buffer = rest;
     }
+    return buffer;
 }
 
 void ClientThread::drain_replies() {
@@ -232,7 +245,7 @@ void ClientThread::drain_replies() {
             Connection& conn = it->second;
             conn.replies.put(reply.seq, std::move(reply.bytes));
             conn.replies.drain(conn.out);
-            enqueue(reply.conn, conn);
+            visit_later(reply.conn, conn);
         }
         // The shard skips a lane whose reply queue is full, and may have gone
         // to sleep with requests left in it. There is room now.

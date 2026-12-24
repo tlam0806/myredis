@@ -74,7 +74,8 @@ TESTS = ("set", "get")
 GROWTH_REQUESTS = 3_000_000
 GROWTH_KEYSPACE = 100_000_000
 GROWTH_PIPELINE = 16
-CLIENTS = 50
+CLIENTS = 50  # connections; --clients changes it
+BENCH_THREADS = 1  # threads redis-benchmark itself uses; --bench-threads changes it
 VALUE_SIZE = 3  # bytes per value (redis-benchmark -d); --value-size changes it
 PORTS = {"myredis": 16380, "redis": 16379, "baseline": 16381}
 
@@ -151,11 +152,13 @@ def rss_mb(pid):
 # Measuring
 # ---------------------------------------------------------------------------
 
-def redis_benchmark(port, test, requests, pipeline, keys):
+def redis_benchmark(port, test, requests, pipeline, keys, clients=None):
     """One redis-benchmark run. Returns (requests/s, p50 ms, p99 ms, max ms)."""
     cmd = ["redis-benchmark", "-p", str(port), "-t", test, "-n", str(requests),
-           "-P", str(pipeline), "-r", str(keys), "-c", str(CLIENTS), "-d", str(VALUE_SIZE),
-           "--csv"]
+           "-P", str(pipeline), "-r", str(keys), "-c", str(clients or CLIENTS),
+           "-d", str(VALUE_SIZE), "--csv"]
+    if BENCH_THREADS > 1:
+        cmd += ["--threads", str(BENCH_THREADS)]
     out = subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=True).stdout
     lines = out.splitlines()
     header = next((i for i, line in enumerate(lines) if line.startswith('"test"')), None)
@@ -169,7 +172,7 @@ def redis_benchmark(port, test, requests, pipeline, keys):
 
 def fill(port, keys):
     # 15 SETs per key, on random keys: each key is missed with probability e^-15.
-    redis_benchmark(port, "set", keys * 15, 200, keys)
+    redis_benchmark(port, "set", keys * 15, 200, keys, clients=50)
 
 
 def measure(pid, port, test, requests, pipeline, keys):
@@ -272,7 +275,8 @@ def report(results, memory, names, rounds):
     if "redis" in names:
         version = subprocess.run(["redis-server", "--version"], capture_output=True, text=True).stdout
         print(f"Redis: {version.split('v=')[1].split()[0]}, persistence off")
-    print(f"{CLIENTS} clients, {VALUE_SIZE}-byte values. Each cell is the median of {rounds} rounds.\n")
+    print(f"{CLIENTS} clients, redis-benchmark threads: {BENCH_THREADS}, "
+          f"{VALUE_SIZE}-byte values. Each cell is the median of {rounds} rounds.\n")
 
     print("| Keys | Pipeline | Command | Server | requests/s | min–max | p50 (ms) | p99 (ms) "
           "| max (ms) | CPU code (ns/req) | CPU kernel (ns/req) | server CPU |")
@@ -371,13 +375,22 @@ def main():
                         help='options for the baseline, e.g. --baseline-args=--single')
     parser.add_argument("--value-size", type=int, default=3,
                         help="bytes per value (default: 3, redis-benchmark's default)")
+    parser.add_argument("--clients", type=int, default=50, help="connections (default: 50)")
+    parser.add_argument("--bench-threads", type=int, default=1,
+                        help="threads redis-benchmark uses (default: 1); raise it when the "
+                             "client is the bottleneck, as it can be for a threaded server")
+    parser.add_argument("--requests", type=int,
+                        help="requests per measurement, instead of each configuration's own")
     parser.add_argument("--configs",
                         help="only these configurations, as KEYS:PIPELINE, comma-separated "
                              "(e.g. 1M:100,100K:100; default: all)")
     parser.add_argument("--no-growth", action="store_true", help="skip the growth run")
     args = parser.parse_args()
 
-    global VALUE_SIZE
+    global VALUE_SIZE, CLIENTS, BENCH_THREADS
+    if min(args.clients, args.bench_threads) < 1 or (args.requests is not None and args.requests < 1):
+        die("--clients, --bench-threads and --requests must be at least 1")
+    CLIENTS, BENCH_THREADS = args.clients, args.bench_threads
     if args.value_size < 1:
         die("--value-size must be at least 1")
     VALUE_SIZE = args.value_size
@@ -388,6 +401,9 @@ def main():
         known = {f"{human(k)}:{pl}" for k, pl, _ in CONFIGS}
         if unknown := wanted - known:
             die(f"unknown --configs {', '.join(sorted(unknown))}; known: {', '.join(sorted(known))}")
+
+    if args.requests:
+        configs = [(k, pl, args.requests) for k, pl, _ in configs]
 
     names = [n.strip() for n in args.servers.split(",") if n.strip()]
     if not names or any(n not in ("myredis", "redis") for n in names):

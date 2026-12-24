@@ -42,9 +42,10 @@ std::size_t Shard::run_once() {
         [[maybe_unused]] const bool pushed = replies.try_push(std::move(reply));
         assert(pushed);
         if (lanes_[i]->on_reply) {
-            lanes_[i]->on_reply();
+            if (requests.empty() || replies.full()) {
+                lanes_[i]->on_reply();
+            }
         }
-        
     }
     return handled;
 }

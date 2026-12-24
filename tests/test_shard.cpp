@@ -221,6 +221,52 @@ TEST(Shard, OnReplyRunsAfterTheRepliesArePushed) {
     EXPECT_FALSE(empty_when_called);
 }
 
+TEST(Shard, WakesOncePerBatchAfterItsLastReply) {
+    Fixture f(1);
+    std::vector<std::size_t> replies_at_wake;
+    f.shard.lane(0).on_reply = [&] {
+        replies_at_wake.push_back(pop_all(f.shard.lane(0).replies).size());
+    };
+    for (int i = 0; i < 50; ++i) {
+        ASSERT_TRUE(f.shard.lane(0).requests.try_push(request(7, i, {"PING"})));
+    }
+    EXPECT_EQ(drain(f.shard), 50u);
+    EXPECT_EQ(replies_at_wake, std::vector<std::size_t>{50});
+}
+
+TEST(Shard, WakesWhenTheReplyQueueFillsUp) {
+    // One more request than there is room for replies: the shard has to stop
+    // with work left, and only the client thread can make room.
+    Fixture f(1);
+    int wakes = 0;
+    f.shard.lane(0).on_reply = [&] { ++wakes; };
+    Reply old;
+    ASSERT_TRUE(f.shard.lane(0).replies.try_push(std::move(old)));
+    for (std::size_t i = 0; i < kCap; ++i) {
+        ASSERT_TRUE(f.shard.lane(0).requests.try_push(request(7, i, {"PING"})));
+    }
+    EXPECT_EQ(drain(f.shard), kCap - 1);
+    EXPECT_FALSE(f.shard.lane(0).requests.empty());
+    EXPECT_EQ(wakes, 1);
+}
+
+TEST(Shard, ABusyLaneDoesNotDelayAnothersWakeup) {
+    Fixture f(2);
+    int wakes[2] = {0, 0};
+    for (int i = 0; i < 2; ++i) f.shard.lane(i).on_reply = [&wakes, i] { ++wakes[i]; };
+    ASSERT_TRUE(f.shard.lane(0).requests.try_push(request(7, 0, {"PING"})));
+    for (int i = 0; i < 100; ++i) {
+        ASSERT_TRUE(f.shard.lane(1).requests.try_push(request(8, i, {"PING"})));
+    }
+    // Lane 0's only reply is ready after the first pass; lane 1 has 99 to go.
+    f.shard.run_once();
+    EXPECT_EQ(wakes[0], 1);
+    EXPECT_EQ(wakes[1], 0);
+    drain(f.shard);
+    EXPECT_EQ(wakes[0], 1);
+    EXPECT_EQ(wakes[1], 1);
+}
+
 TEST(Shard, NoOnReplyIsFine) {
     Fixture f(1);  // on_reply left empty: tests and lanes not wired yet
     ASSERT_TRUE(f.shard.lane(0).requests.try_push(request(1, 0, {"PING"})));

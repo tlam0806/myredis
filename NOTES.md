@@ -1678,3 +1678,52 @@ before writing the code.
   lock-free atomic flag is fine.
 - `stop()` asks a thread to finish; `join()` waits until it has. Every join
   comes before anything the threads use is destroyed.
+
+## 2026-12-24: Phase 3, the threaded server was slower; one wakeup per batch, +76% GET at pipeline 100
+
+**Problem:** the first benchmark of the threaded server (2 shards + 2 client
+threads) against the single-threaded one (`--single`). GET, 100K keys:
+
+| Clients | Pipeline | `--single` | threaded |
+|---|---|---|---|
+| 1 | 1 | 16.8K | 14.6K (-13%) |
+| 50 | 1 | 42.2K | 41.7K (same, within noise) |
+| 50 | 100 | 3.33M | 1.78M (-47%) |
+
+More threads made it worse. At pipeline 100 every shard and client thread was
+about 90% busy, but a profile (`sample`) showed what with: the shards spent 77%
+of their time in `Poller::wake()`, one `kevent` system call **per reply**.
+
+**Rejected:**
+- Wake only if the reply queue was empty before the push. The client thread can
+  empty the queue and go to sleep between the check and the push: the reply is
+  stuck (a lost wakeup). The shard would be guessing what another thread does.
+- Wake when `run_once()` returns 0. That is when *all* lanes are idle, so one
+  busy client thread delays the replies of the others without limit.
+
+**Change:** after pushing a reply, `Shard::run_once()` wakes the client thread
+only if that lane has no more requests, or its reply queue is full. In any other
+case the shard comes back to the lane and checks again after the next push, so
+no reply is left without a wakeup.
+
+**Result** (50 clients, 3-byte values, median of 3 alternating rounds, Apple M4;
+a background process was using one core):
+
+| Pipeline | Command | before | after | change | p99 (ms) |
+|---|---|---|---|---|---|
+| 100 | GET | 1.77M | 3.12M | +76% | 3.82 → 2.23 |
+| 100 | SET | 2.04M | 2.89M | +42% | 3.63 → 2.21 |
+| 1 | GET, SET | 40K | 40K | none | |
+
+Against `--single` in a separate run it is still behind: GET 2.88M vs 3.23M
+(-11%), SET 2.62M vs 3.06M (-14%).
+
+**Lessons:**
+- "Busy" is not "useful": look at what a thread is busy with.
+- Decide when to signal from what the thread knows about its own work, and
+  signal after the data is visible.
+
+**Next problem:** the bottleneck moved to the client threads, about 98% busy
+while the shards sleep 39% of the time. About 22% of a client thread is
+`write()`, and 15% is moving memory, probably mostly the erase from the input
+buffer after every command.

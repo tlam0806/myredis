@@ -41,8 +41,11 @@ namespace myredis {
 //  - A client thread sleeps in kevent, not on this shard. Whoever wires the
 //    threads sets each lane's on_reply to wake that lane's client thread
 //    (ClientThread::wake()).
-//  - run_once() calls a lane's on_reply (if set) after pushing replies to that
-//    lane, before it returns. Not for a lane it pushed nothing to.
+//  - Waking is a system call, so on_reply (if set) isn't called for every reply:
+//    only after a push that leaves the lane with no more requests, or with a
+//    full reply queue. Otherwise the shard comes back to this lane, and that
+//    later push does the check again: no reply is left without a wakeup.
+//  - Each lane is judged alone: a busy lane must not delay another's wakeup.
 //  - A lane whose reply queue is full is skipped; if nothing else is left the
 //    shard goes to sleep. Only a notify() wakes it again, so whoever makes
 //    room in a full reply queue must make sure one comes.
@@ -57,7 +60,8 @@ public:
     struct Lane {
         RequestQueue requests;
         ReplyQueue replies;
-        // Called on the shard thread after replies were pushed to this lane.
+        // Called on the shard thread when replies are waiting in this lane and
+        // it is time to fetch them; not once per reply.
         // Set before the shard thread starts, never changed after.
         std::function<void()> on_reply;
     };

@@ -1826,3 +1826,58 @@ more often, with fewer replies each time, and make more and smaller writes.
 
 `scripts/profile.py` is new: it runs the server under load and shows what each
 thread spends its time on.
+
+## 2026-12-25: Phase 3, this Mac can't show whether the threaded server scales
+
+**Problem:** after the last three changes, does it help to use more shards or
+more client threads?
+
+**Replies per `write()`:** the guess from the last entry was right. With
+temporary counters (GET, 50 clients, pipeline 100), replies per `write()` went
+from 80 to 58 when the parser change made the client threads faster. Shards send
+fewer wakeups than before (1.9 per 100 commands instead of 3.6, so about one per
+shard). But a client thread that is already waiting reacts to each one, with the
+replies ready at that moment. When it was slow, several batches piled up into
+one pass. Not changed: holding replies back would add latency.
+
+**Thread counts** (GET, 100K keys, pipeline 100, 2 redis-benchmark processes,
+median of 3 alternating rounds, Apple M4; a background process used one core):
+
+| Shards + client threads | 3-byte values | server cores | 4 KB values | server cores |
+|---|---|---|---|---|
+| `--single` | 3.30M | 1.0 | 443K | 1.0 |
+| 1 + 1 | 2.97M | 1.4 | 423K | 1.4 |
+| 1 + 2 | 2.84M | 1.7 | 414K | 1.4 |
+| 1 + 3 | 2.71M | 1.8 | 407K | 1.6 |
+| 2 + 1 | 2.70M | 1.5 | 422K | 1.6 |
+| 2 + 2 | 2.76M | 2.2 | 418K | 1.6 |
+| 2 + 3 | 2.65M | 2.2 | 420K | 1.8 |
+
+With 4 KB values the ranges overlap. More threads never helped, although
+neither the server's threads nor the benchmark processes (54% of a core each,
+with 4 KB values) were fully busy.
+
+**The check that explains it:** separate `--single` servers, each with its own
+data and its own redis-benchmark (25 clients). They share nothing, so their total
+should grow with their number:
+
+| Total GET/s | 1 server | 2 servers | 3 servers |
+|---|---|---|---|
+| 4 KB values, pipeline 100 | 330K | 313K | 329K |
+| 3-byte values, pipeline 100 | 2.44M | 2.70M | 2.66M |
+| 3-byte values, pipeline 1 | 30.6K | 29.8K | 29.4K |
+
+It doesn't. The limit is something they all share, most likely how macOS handles
+local TCP connections, plus the few fast cores (4). Not found out exactly.
+
+**What this means:**
+- CPU per request is still a valid measurement here; requests/s with more
+  threads is not.
+- These numbers don't show that 1 + 1 is the best setup, so the default stays
+  at 2 + 2, still not tuned.
+
+**Lesson:** before blaming a design for not scaling, check that the test itself
+can scale.
+
+**Next problem:** measure on Linux, if possible with the benchmark on another
+machine. The epoll backend has never been run there, only type-checked.

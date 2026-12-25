@@ -12,8 +12,9 @@
 
 namespace myredis {
 
-Acceptor::Acceptor(std::uint16_t port, std::vector<ClientThread*> clients) :
-    listen_fd_(net::listen_tcp(port)),
+Acceptor::Acceptor(std::uint16_t port, std::vector<ClientThread*> clients,
+                   const std::string& address) :
+    listen_fd_(net::listen_tcp(port, address)),
     port_(net::local_port(listen_fd_)),
     clients_(std::move(clients))
 {

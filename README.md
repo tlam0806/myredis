@@ -24,12 +24,14 @@ cmake --preset release && cmake --build --preset release                        
 
 ./build/release/myredis              # listens on 127.0.0.1:6380, 2 shards and 2 client threads
 ./build/release/myredis --shards 4 --client-threads 4
+./build/release/myredis --bind 10.0.0.5   # another machine can connect. No password: private networks only
 ./build/release/myredis --single     # the single-threaded server of phase 2
 redis-cli -p 6380 ping
 ./build/release/myredis_bench        # micro-benchmark (baseline std::unordered_map)
 ./build/release/myredis_bench_memory # memory used by Store with 1M keys (a few seconds)
 scripts/bench_vs_redis.sh            # compare with real Redis (once GET/SET exist)
 scripts/bench.py                     # thorough: starts the servers, 5 alternating rounds, CPU per request (~8 min)
+scripts/linux.sh test                # build and run the tests on Linux (epoll), in a Docker container; also asan, tsan, run
 scripts/profile.py                   # macOS: where each thread spends its time under load (~10 s)
 ```
 

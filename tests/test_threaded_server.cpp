@@ -25,6 +25,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -361,6 +362,14 @@ private:
 };
 
 }  // namespace
+
+TEST(ThreadedServer, ListensOnTheGivenAddress) {
+    ThreadedServer server(0, 1, 1, "0.0.0.0");  // every address, so 127.0.0.1 too
+    Fd fd{connect_to(server.port())};
+    EXPECT_GE(fd.fd, 0);
+    EXPECT_THROW(ThreadedServer(0, 1, 1, "localhost"), std::system_error);  // not an address
+    EXPECT_THROW(ThreadedServer(0, 1, 1, "192.0.2.1"), std::system_error);  // not ours
+}
 
 TEST(ThreadedServer, AnswersARequest) {
     RunningServer server(2, 2);

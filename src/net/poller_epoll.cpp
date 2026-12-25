@@ -34,13 +34,14 @@ void remove_from(int epfd, int fd) {
 
 }  // namespace
 
-// Not tested: the project is only built and tested on macOS (kqueue) for now.
-//
 // epoll has one registration per fd, and EPOLLET applies to both directions.
 // To get level-triggered reads and edge-triggered writes, each socket is in
 // two epolls: fd_ for reading, write_fd_ for writing. write_fd_ is itself in
 // fd_, which reports it as readable while it has events, so one epoll_wait on
 // fd_ covers both.
+//
+// When the peer closes, the kernel wakes write_fd_ too, and as the socket is
+// still writable it is reported once more. kqueue doesn't do that.
 Poller::Poller() : fd_(::epoll_create1(EPOLL_CLOEXEC)) {
     if (fd_ < 0) fail("epoll_create1");
     try {

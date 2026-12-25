@@ -3,8 +3,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <string>
 #include <string_view>
 
+#include "net/socket.hpp"
 #include "server/server.hpp"
 #include "server/threaded_server.hpp"
 
@@ -13,6 +15,7 @@ namespace {
 struct Options {
     // Default to 6380 so it can run next to a real Redis on 6379 for comparisons.
     int port = 6380;
+    std::string bind = myredis::net::kLoopback;
     // Starting values, not tuned yet.
     int shards = 2;
     int client_threads = 2;
@@ -37,7 +40,10 @@ bool parse_options(int argc, char** argv, Options& options) {
             options.single = true;
             continue;
         }
-        if (arg == "--port") {
+        if (arg == "--bind") {
+            if (*value == '\0') return false;
+            options.bind = value;
+        } else if (arg == "--port") {
             if (!parse_number(value, 0, 65535, options.port)) return false;
         } else if (arg == "--shards") {
             if (!parse_number(value, 1, 256, options.shards)) return false;
@@ -53,7 +59,7 @@ bool parse_options(int argc, char** argv, Options& options) {
 
 // Runs `server` until Ctrl-C or SIGTERM. Works for Server and ThreadedServer.
 template <typename S>
-void serve(S& server) {
+void serve(S& server, const Options& options) {
     // The handler may interrupt any thread, whatever it is doing. stop() only
     // sets an atomic flag; the server's destructor does the real shutdown.
     static S* running = nullptr;
@@ -62,7 +68,11 @@ void serve(S& server) {
     std::signal(SIGINT, handler);
     std::signal(SIGTERM, handler);
 
-    std::printf("myredis listening on 127.0.0.1:%u\n", static_cast<unsigned>(server.port()));
+    std::printf("myredis listening on %s:%u\n", options.bind.c_str(),
+                static_cast<unsigned>(server.port()));
+    if (options.bind != myredis::net::kLoopback) {
+        std::printf("warning: no password: anyone who can reach this address has full access\n");
+    }
     std::fflush(stdout);
     server.run();
 
@@ -78,7 +88,7 @@ int main(int argc, char** argv) {
     Options options;
     if (!parse_options(argc, argv, options)) {
         std::fprintf(stderr,
-                     "usage: %s [--port N] [--shards N] [--client-threads N] [--single]\n",
+                     "usage: %s [--bind IPV4] [--port N] [--shards N] [--client-threads N] [--single]\n",
                      argv[0]);
         return 2;
     }
@@ -89,12 +99,13 @@ int main(int argc, char** argv) {
     try {
         const auto port = static_cast<std::uint16_t>(options.port);
         if (options.single) {
-            myredis::Server server(port);
-            serve(server);
+            myredis::Server server(port, options.bind);
+            serve(server, options);
         } else {
             myredis::ThreadedServer server(port, static_cast<std::size_t>(options.shards),
-                                           static_cast<std::size_t>(options.client_threads));
-            serve(server);
+                                           static_cast<std::size_t>(options.client_threads),
+                                           options.bind);
+            serve(server, options);
         }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "fatal: %s\n", e.what());

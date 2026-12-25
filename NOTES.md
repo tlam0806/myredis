@@ -1881,3 +1881,48 @@ can scale.
 
 **Next problem:** measure on Linux, if possible with the benchmark on another
 machine. The epoll backend has never been run there, only type-checked.
+
+## 2026-12-26: Phase 3, first run on Linux: the threaded server scales, +35% GET at pipeline 100
+
+**Problem:** the epoll backend had never been run, and macOS couldn't show
+whether threads help (last entry).
+
+**Change:**
+- `scripts/linux.sh` builds and tests in an Ubuntu 24.04 container (OrbStack, on
+  the same Mac): `test`, `asan`, `tsan`, `run`, `shell`.
+- `--bind` listens on another address, for a benchmark on a second machine. The
+  default is still 127.0.0.1, because there is no password.
+
+**epoll:** all 274 tests pass, also with ASan and TSan (TSan: the poller, queue
+and threading tests). Two poller tests failed at first, because they asked for
+too much: when the peer closes, epoll reports the socket as writable once more,
+which kqueue doesn't. The server only tries a write with nothing to send. The
+contract in `poller.hpp` now allows it, and the tests check that it doesn't
+repeat.
+
+**Can the test scale?** Separate `--single` servers, each with its own
+redis-benchmark (GET, 25 clients each, median of 3 rounds):
+
+| Total GET/s | 1 server | 2 servers | 3 servers |
+|---|---|---|---|
+| pipeline 100 | 5.63M | 11.4M | 15.4M |
+| pipeline 1 | 360K | 688K | 1.01M |
+
+Yes, so the limit in the last entry was macOS, not the server.
+
+**Result** (Linux container on an Apple M4, 4 fast cores; GET, 100K keys, 3-byte
+values, 2 redis-benchmark processes with 25 clients each, median of 3
+alternating rounds):
+
+| Shards + client threads | pipeline 100 | server cores | pipeline 1 | server cores |
+|---|---|---|---|---|
+| `--single` | 6.44M (6.20–7.52) | 1.0 | 643K (486–668) | 0.8 |
+| 1 + 1 | 4.52M (4.30–4.65) | 1.8 | 649K (640–688) | 1.2 |
+| 1 + 2 | 7.68M (7.56–7.75) | 2.2 | 458K (454–460) | 1.0 |
+| 2 + 2 | 8.70M (8.19–9.16) | 3.7 | 535K (456–573) | 1.7 |
+
+At pipeline 100, 2 + 2 is 35% faster than `--single`, on 3.7 cores instead of 1.
+At pipeline 1, threads don't help, and the numbers are noisy.
+
+**Next problem:** 3.7 times the CPU for 1.35 times the throughput. And more
+shards can't be tried here: the server and the benchmark share 4 fast cores.

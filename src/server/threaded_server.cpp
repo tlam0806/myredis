@@ -3,7 +3,7 @@
 namespace myredis {
 
 ThreadedServer::ThreadedServer(std::uint16_t port, std::size_t shard_count,
-                               std::size_t client_thread_count)
+                               std::size_t client_thread_count, const std::string& address)
 {
     shards_.resize(shard_count);
     std::vector<Shard*> raw_shards;
@@ -24,7 +24,7 @@ ThreadedServer::ThreadedServer(std::uint16_t port, std::size_t shard_count,
             };
         }
     }
-    acceptor_ = std::make_unique<Acceptor>(port, raw_clients);
+    acceptor_ = std::make_unique<Acceptor>(port, raw_clients, address);
 }
 
 ThreadedServer::~ThreadedServer() {

@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <thread>
@@ -128,8 +129,13 @@ TEST(Poller, ReportsPeerCloseAsReadable) {
     ::shutdown(s.b, SHUT_WR);
 
     std::array<Event, 8> ev;
+    // epoll may add a writable event, once.
+    const int n = p.wait(ev, 1000);
+    EXPECT_EQ(std::count_if(ev.begin(), ev.begin() + n, [](const Event& e) { return e.readable; }),
+              1);
     ASSERT_EQ(p.wait(ev, 1000), 1);
     EXPECT_TRUE(ev[0].readable);
+    EXPECT_FALSE(ev[0].writable);
     char c;
     EXPECT_EQ(::read(s.a, &c, 1), 0);  // EOF
 }
@@ -207,7 +213,11 @@ TEST(Poller, StopReadingSilencesDataAndPeerClose) {
     ASSERT_EQ(::write(s.b, "x", 1), 1);
     ::shutdown(s.b, SHUT_WR);
 
+    // epoll may report writable when the peer closes, but only once: a
+    // connection waiting for its last replies must not keep the thread busy.
     std::array<Event, 8> ev;
+    const int n = p.wait(ev, 10);
+    for (int i = 0; i < n; ++i) EXPECT_FALSE(ev[i].readable);
     EXPECT_EQ(p.wait(ev, 10), 0);
 }
 

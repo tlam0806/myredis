@@ -6,6 +6,7 @@
 #include <unordered_map>
 
 #include "net/poller.hpp"
+#include "net/socket.hpp"
 #include "server/handler.hpp"
 #include "store/store.hpp"
 
@@ -24,7 +25,7 @@ struct Connection {
 // per core, each owning a shard of the keyspace.
 class Server {
 public:
-    explicit Server(uint16_t port);
+    explicit Server(uint16_t port, const std::string& address = net::kLoopback);
     ~Server();
     Server(const Server&) = delete;
     Server& operator=(const Server&) = delete;

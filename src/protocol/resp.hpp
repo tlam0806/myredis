@@ -23,9 +23,6 @@ inline constexpr std::size_t kMaxHeaderLen = 32;
 // A full command was found at the front of the buffer.
 struct Command {
     // Bytes of the input used by this command; the next command starts here.
-    // Command name and arguments. They point INTO the input buffer (no copy),
-    // so they are valid only while that buffer's memory is not modified.
-    std::vector<std::string_view> args;
     std::string_view rest;
 };
 
@@ -53,7 +50,13 @@ using ParseResult = std::variant<Command, Incomplete, ProtocolError>;
 // never needs to look at the payload bytes, so re-parsing from the start after
 // every read costs O(number of args), whatever the payload size. kMaxArgs keeps
 // that small.
-ParseResult parse_command(std::string_view buf);
+//
+// On success, `args` holds the command name and its arguments. They point INTO
+// the input buffer (no copy), so they are valid only while that buffer's memory
+// is not modified. What `args` held before is dropped, but its memory is reused:
+// pass the same vector again to parse without allocating. On Incomplete or
+// ProtocolError its contents mean nothing.
+ParseResult parse_command(std::string_view buf, std::vector<std::string_view>& args);
 // HeaderResult read_header(std::string_view buf, char type);
 
 

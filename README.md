@@ -30,6 +30,7 @@ redis-cli -p 6380 ping
 ./build/release/myredis_bench_memory # memory used by Store with 1M keys (a few seconds)
 scripts/bench_vs_redis.sh            # compare with real Redis (once GET/SET exist)
 scripts/bench.py                     # thorough: starts the servers, 5 alternating rounds, CPU per request (~8 min)
+scripts/profile.py                   # macOS: where each thread spends its time under load (~10 s)
 ```
 
 The default port is 6380, so it can run next to real Redis on 6379.

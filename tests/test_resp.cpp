@@ -15,6 +15,7 @@
 #include <ostream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -23,13 +24,27 @@
 using myredis::resp::kMaxArgs;
 using myredis::resp::kMaxBulkLen;
 using myredis::resp::kMaxHeaderLen;
-using myredis::resp::Command;
 using myredis::resp::Incomplete;
-using myredis::resp::parse_command;
-using myredis::resp::ParseResult;
 using myredis::resp::ProtocolError;
 
 namespace {
+
+// parse_command() fills a vector owned by the caller. Most tests parse one
+// command at a time, so here the arguments travel with the result.
+struct Command {
+    std::vector<std::string_view> args;
+    std::string_view rest;
+};
+using ParseResult = std::variant<Command, Incomplete, ProtocolError>;
+
+ParseResult parse_command(std::string_view buf) {
+    // Not empty: whatever an earlier command left there must not show up.
+    std::vector<std::string_view> args{"left", "over"};
+    const auto result = myredis::resp::parse_command(buf, args);
+    if (auto* incomplete = std::get_if<Incomplete>(&result)) return *incomplete;
+    if (auto* error = std::get_if<ProtocolError>(&result)) return *error;
+    return Command{std::move(args), std::get<myredis::resp::Command>(result).rest};
+}
 
 // Encodes a command the way a real client does: an array of bulk strings.
 std::string encode(std::initializer_list<std::string_view> args) {
@@ -236,6 +251,23 @@ TEST(Resp, WalksThroughManyCommandsWithAnOffset) {
         ++count;
     }
     EXPECT_EQ(count, 1000);
+}
+
+TEST(Resp, ReusesTheCallersVector) {
+    // The point of filling the caller's vector: once it is big enough, parsing
+    // allocates nothing for the arguments.
+    const std::string buf = encode({"SET", "key", "value"}) + encode({"GET", "key"});
+    std::vector<std::string_view> args;
+    const auto first = myredis::resp::parse_command(buf, args);
+    ASSERT_TRUE(std::holds_alternative<myredis::resp::Command>(first));
+    EXPECT_EQ(args, (std::vector<std::string_view>{"SET", "key", "value"}));
+
+    const std::string_view* const memory = args.data();
+    const std::string_view rest = std::get<myredis::resp::Command>(first).rest;
+    const auto second = myredis::resp::parse_command(rest, args);
+    ASSERT_TRUE(std::holds_alternative<myredis::resp::Command>(second));
+    EXPECT_EQ(args, (std::vector<std::string_view>{"GET", "key"}));
+    EXPECT_EQ(args.data(), memory) << "the vector's memory was replaced";
 }
 
 // ---------------------------------------------------------------------------

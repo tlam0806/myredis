@@ -141,6 +141,9 @@ private:
     // By shard: got a command since its last notify(). Sized from shards_, so it
     // must be declared after it.
     std::vector<bool> should_notify_;
+    // Arguments of the command being dispatched, valid until the next
+    // parse_command(). A member so that its memory is reused.
+    std::vector<std::string_view> args_;
 };
 
 }  // namespace myredis

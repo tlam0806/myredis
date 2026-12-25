@@ -197,7 +197,8 @@ void execute(const Args& args, std::string& out, Store& store) {
 bool handle_input(std::string& in, std::string& out, Store& store) {
     std::string_view buf = in;
     while (buf.size()) {
-        resp::ParseResult parse_result = resp::parse_command(buf);
+        std::vector<std::string_view> args;
+        resp::ParseResult parse_result = resp::parse_command(buf, args);
         if (auto* error = std::get_if<resp::ProtocolError>(&parse_result)) {
             out += "-ERR " + std::string(error->reason) + "\r\n";
             return false;
@@ -205,7 +206,7 @@ bool handle_input(std::string& in, std::string& out, Store& store) {
         if (std::holds_alternative<resp::Incomplete>(parse_result)) {
             break;
         }
-        auto& [args, rest] = std::get<resp::Command>(parse_result);
+        std::string_view rest = std::get<resp::Command>(parse_result).rest;
         execute(args, out, store);
         buf = rest;
     }
@@ -223,7 +224,8 @@ bool InputHandler::handle(std::string& in, std::string& out, Store& store) {
 
     std::string_view buf = in;
     while (buf.size()) {
-        resp::ParseResult parse_result = resp::parse_command(buf);
+        std::vector<std::string_view> args;
+        resp::ParseResult parse_result = resp::parse_command(buf, args);
         if (auto* error = std::get_if<resp::ProtocolError>(&parse_result)) {
             run_all_commands();
             out += "-ERR " + std::string(error->reason) + "\r\n";
@@ -232,7 +234,7 @@ bool InputHandler::handle(std::string& in, std::string& out, Store& store) {
         if (std::holds_alternative<resp::Incomplete>(parse_result)) {
             break;
         }
-        auto& [args, rest] = std::get<resp::Command>(parse_result);
+        std::string_view rest = std::get<resp::Command>(parse_result).rest;
         commands_.push_back(std::move(args));
         buf = rest;
     }

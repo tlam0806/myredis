@@ -3,9 +3,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
+#include "net/socket.hpp"
 #include "server/acceptor.hpp"
 #include "server/client_thread.hpp"
 #include "server/shard.hpp"
@@ -31,7 +33,8 @@ namespace myredis {
 class ThreadedServer {
 public:
     // Port 0 picks a free port. At least one shard and one client thread.
-    ThreadedServer(std::uint16_t port, std::size_t shard_count, std::size_t client_thread_count);
+    ThreadedServer(std::uint16_t port, std::size_t shard_count, std::size_t client_thread_count,
+                   const std::string& address = net::kLoopback);
     // run() must have returned.
     ~ThreadedServer();
     ThreadedServer(const ThreadedServer&) = delete;

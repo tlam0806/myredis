@@ -3,9 +3,11 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "net/poller.hpp"
+#include "net/socket.hpp"
 #include "server/client_thread.hpp"
 
 namespace myredis {
@@ -31,9 +33,10 @@ namespace myredis {
 // drops it).
 class Acceptor {
 public:
-    // Listens on 127.0.0.1:port; 0 picks a free port. `clients`: at least one;
-    // they must outlive this object.
-    Acceptor(std::uint16_t port, std::vector<ClientThread*> clients);
+    // Listens on address:port; port 0 picks a free one. `clients`: at least
+    // one; they must outlive this object.
+    Acceptor(std::uint16_t port, std::vector<ClientThread*> clients,
+             const std::string& address = net::kLoopback);
     // Closes the listening socket. run() must have returned.
     ~Acceptor();
     Acceptor(const Acceptor&) = delete;

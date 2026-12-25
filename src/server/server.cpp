@@ -11,8 +11,8 @@
 
 namespace myredis {
 
-Server::Server(uint16_t port)
-    : listen_fd_(net::listen_tcp(port)), port_(net::local_port(listen_fd_)) {
+Server::Server(uint16_t port, const std::string& address)
+    : listen_fd_(net::listen_tcp(port, address)), port_(net::local_port(listen_fd_)) {
     poller_.add(listen_fd_);
 }
 

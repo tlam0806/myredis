@@ -19,7 +19,8 @@ struct Event {
 //
 // Read is level-triggered: reported on every wait() while there is data or the
 // peer has closed. Write is edge-triggered: reported once after add(), then
-// only when a full socket gets room again.
+// when a full socket gets room again. epoll may also report it once more when
+// the peer closes, so a writable event doesn't mean the socket was full before.
 //
 // Read and write readiness are separate events, so the same fd may appear
 // twice in one wait() result. Callers must handle that.

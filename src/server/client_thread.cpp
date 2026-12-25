@@ -196,7 +196,7 @@ std::string_view ClientThread::dispatch_impl(int fd, Connection& c) {
             visit_later(fd, c);
             return buffer;
         }
-        resp::ParseResult parse_result = resp::parse_command(buffer);
+        resp::ParseResult parse_result = resp::parse_command(buffer, args_);
         if (auto* error = std::get_if<resp::ProtocolError>(&parse_result)) {
             c.replies.put(c.replies.reserve(), "-ERR " + std::string(error->reason) + "\r\n");
             buffer = "";
@@ -206,13 +206,13 @@ std::string_view ClientThread::dispatch_impl(int fd, Connection& c) {
         if (std::holds_alternative<resp::Incomplete>(parse_result)) {
             break;
         }
-        auto& [args, rest] = std::get<resp::Command>(parse_result);
-        if (auto reply = local_reply(args, shards_.size())) {
+        std::string_view rest = std::get<resp::Command>(parse_result).rest;
+        if (auto reply = local_reply(args_, shards_.size())) {
             c.replies.put(c.replies.reserve(), std::string(*reply));
             buffer = rest;
             continue;
         }
-        const std::size_t shard_index = args.size() < 2 ? 0 : shard_of(args[1], shards_.size());
+        const std::size_t shard_index = args_.size() < 2 ? 0 : shard_of(args_[1], shards_.size());
         Shard* shard = shards_[shard_index];
         Shard::Lane& lane = shard->lane(index_);
         if (lane.requests.full()) {
@@ -222,7 +222,7 @@ std::string_view ClientThread::dispatch_impl(int fd, Connection& c) {
         Request req;
         req.conn = fd;
         req.seq = c.replies.reserve();
-        req.args.assign(args.begin(), args.end());   // string_view → string, copies the bytes
+        req.args.assign(args_.begin(), args_.end());   // string_view → string, copies the bytes
         [[maybe_unused]] const bool pushed = lane.requests.try_push(std::move(req));
         assert(pushed);
         should_notify_[shard_index] = true;

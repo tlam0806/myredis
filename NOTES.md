@@ -1777,3 +1777,52 @@ second half, notify and its lock take 1-2%.
 **Next problem:** the tie costs about 3 cores instead of 1. A GET takes about
 730 ns of CPU in our code, against 132 ns with `--single`: the price of passing
 it between threads (copied strings, allocations, queues, reorder buffer).
+
+## 2026-12-25: Phase 3, the parser reuses the caller's vector: -40% CPU in our code per request, same throughput
+
+**Problem:** `malloc` and `free` took about 31% of each client thread. (Part of
+it shows up in the profile as `mach_absolute_time`: macOS's `free()` calls it.)
+Short strings are stored inside `std::string`, so the characters weren't the
+cause: the vectors were. One GET cost 3 allocations: 2 while the parser's vector
+of `string_view`s grew, and 1 for the request's vector of `string`s.
+
+**Change:** `parse_command` fills a vector owned by the caller. `ClientThread`
+keeps one as a member and passes it every time, so a GET now costs 1
+allocation. The old server still uses a new vector per command, because it
+collects several commands before running them.
+
+**Rejected:**
+- A `static` vector in the parser: shared by all client threads, a data race.
+- Parsing into `std::string`s and moving them into the request: the same number
+  of copies and allocations, but wasted work when the command isn't sent
+  (incomplete, queue full, answered locally).
+- A ring buffer per connection, with shards reading the arguments in place: no
+  allocation and no copy at all. But it must never split a command at its end,
+  needs another path for commands bigger than the ring, must pause reading when
+  full, and keep the bytes alive for a broken connection. Too much for the one
+  allocation left: `malloc` and `free` are now 2% of a client thread and 5% of a
+  shard.
+
+**Result** (50 clients, 100K keys, pipeline 100, 2 shards + 2 client threads,
+median of 5 alternating rounds, Apple M4; the machine was noisy):
+
+| | GET before | GET after | SET before | SET after |
+|---|---|---|---|---|
+| CPU in our code (ns/request) | 708 | 424 | 750 | 426 |
+| CPU in the kernel (ns/request) | 314 | 400 | 296 | 392 |
+| server CPU | 313% | 238% | 290% | 240% |
+| requests/s | 2.98M | 2.92M | 2.73M | 2.93M |
+
+The ranges of requests/s overlap a lot: no clear change. With 2
+redis-benchmark threads (only 2 rounds) GET went from 2.86M to 2.63M and SET
+from 2.63M to 2.70M. Against `--single`: -6% for both.
+
+**Lesson:** less CPU per request isn't more requests per second when the CPU is
+no longer the limit: client threads now wait 27% of the time, shards 65%.
+
+**Next problem:** kernel time per request went up by about 30%, and `write()` is
+now 39% of a client thread. A guess, not measured: the client threads wake up
+more often, with fewer replies each time, and make more and smaller writes.
+
+`scripts/profile.py` is new: it runs the server under load and shows what each
+thread spends its time on.

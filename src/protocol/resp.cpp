@@ -80,7 +80,7 @@ ArgumentResult read_argument(std::string_view buf) {
 }
 }
 
-ParseResult parse_command(std::string_view buf) {
+ParseResult parse_command(std::string_view buf, std::vector<std::string_view>& args) {
     HeaderResult found_args_num = read_header(buf, '*');
     if (auto* incomplete = std::get_if<Incomplete>(&found_args_num)) {
         return *incomplete;
@@ -93,8 +93,8 @@ ParseResult parse_command(std::string_view buf) {
     if (args_num <= 0 || args_num > (long long)kMaxArgs) {
         return ProtocolError{"invalid number of arguments"};
     }
-    std::vector<std::string_view> args;
-    
+    args.reserve(args_num);
+    args.clear();
     while (args_num-- > 0) {
         ArgumentResult found_argument = read_argument(buf);
         if (auto* incomplete = std::get_if<Incomplete>(&found_argument)) {
@@ -107,7 +107,7 @@ ParseResult parse_command(std::string_view buf) {
         args.push_back(argument);
         buf = after_argument;
     }
-    return Command{std::move(args), buf};
+    return Command{buf};
 }
 
 

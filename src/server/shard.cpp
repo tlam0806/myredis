@@ -16,6 +16,14 @@ std::vector<std::unique_ptr<Shard::Lane>> make_lanes(std::size_t count) {
     return lanes;
 }
 
+// Heap memory that the request holds on to: capacities, not sizes, because a
+// string or vector that gets a shorter content keeps its old memory.
+std::size_t memory_taken(const Request& request) {
+    std::size_t bytes = request.args.capacity() * sizeof(std::string);
+    for (const std::string& arg : request.args) bytes += arg.capacity();
+    return bytes;
+}
+
 }  // namespace
 
 Shard::Shard(std::size_t lanes) : lanes_(make_lanes(lanes)) {}
@@ -31,16 +39,22 @@ std::size_t Shard::run_once() {
         if (requests.empty()) continue;
         if (replies.full()) continue;
         ++handled;
-        Request request;
-        [[maybe_unused]] const bool popped = requests.try_pop(request);
-        assert(popped);
-        Reply reply;
-        reply.conn = request.conn;
-        reply.seq = request.seq;
-        views_.assign(request.args.begin(), request.args.end());
-        execute(views_, reply.bytes, store_);
-        [[maybe_unused]] const bool pushed = replies.try_push(std::move(reply));
-        assert(pushed);
+        Request* request = requests.front();
+        assert(request != nullptr);
+        Reply* reply = replies.try_reserve();
+        assert(reply != nullptr);
+        reply->conn = request->conn;
+        reply->seq = request->seq;
+        views_.assign(request->args.begin(), request->args.end());
+        reply->bytes.clear();  // the slot may hold an old reply, and execute() appends
+        execute(views_, reply->bytes, store_);
+        // views_ points into the request: it must stay as it is until here, and
+        // after pop() the slot belongs to the client thread.
+        if (memory_taken(*request) > kMaxKeptBytes) {
+            request->args = std::vector<std::string>();
+        }
+        requests.pop();
+        replies.publish();
         if (lanes_[i]->on_reply) {
             if (requests.empty() || replies.full()) {
                 lanes_[i]->on_reply();

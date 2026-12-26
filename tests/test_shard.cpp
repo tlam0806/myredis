@@ -273,6 +273,110 @@ TEST(Shard, NoOnReplyIsFine) {
     EXPECT_EQ(drain(f.shard), 1u);
 }
 
+// ---- the memory of a slot ------------------------------------------------------
+//
+// A handled request stays in its slot, so that the next one there can reuse its
+// memory. These tests look at the slot after run_once() has given it back; that
+// is fine only because no other thread uses the queue.
+
+namespace {
+
+// Heap memory that `args` holds on to, used or not. Counts a short text too,
+// although it may sit inside the std::string itself.
+std::size_t held_bytes(const Args& args) {
+    std::size_t bytes = args.capacity() * sizeof(std::string);
+    for (const std::string& arg : args) bytes += arg.capacity();
+    return bytes;
+}
+
+// There are kQueueCapacity slots per lane, so this is up to 16 MB per lane.
+constexpr std::size_t kMostHeldPerSlot = 16 * 1024;
+
+}  // namespace
+
+TEST(ShardMemory, KeepsTheMemoryOfASmallRequest) {
+    Fixture f(1);
+    auto& lane = f.shard.lane(0);
+    ASSERT_TRUE(lane.requests.try_push(request(1, 0, {"SET", std::string(40, 'k'), std::string(100, 'v')})));
+    const Args& slot = lane.requests.front()->args;
+    const std::string* array = slot.data();
+    const char* key = slot[1].data();
+    const char* value = slot[2].data();
+
+    ASSERT_EQ(drain(f.shard), 1u);
+    ASSERT_EQ(slot.size(), 3u) << "the strings must stay alive to be reused";
+    EXPECT_EQ(slot.data(), array);
+    EXPECT_EQ(slot[1].data(), key);
+    EXPECT_EQ(slot[2].data(), value);
+    EXPECT_GE(slot[1].capacity(), 40u);
+    EXPECT_GE(slot[2].capacity(), 100u);
+}
+
+TEST(ShardMemory, GivesBackALargeValue) {
+    Fixture f(1);
+    auto& lane = f.shard.lane(0);
+    ASSERT_TRUE(lane.requests.try_push(request(1, 0, {"SET", "k", std::string(1'000'000, 'v')})));
+    const Args& slot = lane.requests.front()->args;
+
+    ASSERT_EQ(drain(f.shard), 1u);
+    EXPECT_LE(held_bytes(slot), kMostHeldPerSlot);
+    EXPECT_EQ(pop_all(lane.replies).at(0).bytes, "+OK\r\n");
+}
+
+// No single argument is large, but together they are.
+TEST(ShardMemory, GivesBackManySmallArguments) {
+    Fixture f(1);
+    auto& lane = f.shard.lane(0);
+    Args args = {"DEL"};
+    for (int i = 0; i < 5'000; ++i) args.push_back(std::string(100, 'k') + std::to_string(i));
+    ASSERT_TRUE(lane.requests.try_push(request(1, 0, std::move(args))));
+    const Args& slot = lane.requests.front()->args;
+
+    ASSERT_EQ(drain(f.shard), 1u);
+    EXPECT_LE(held_bytes(slot), kMostHeldPerSlot);
+    EXPECT_EQ(pop_all(lane.replies).at(0).bytes, ":0\r\n");
+}
+
+// Every request here is small, about 3 KB. But the long argument moves to the
+// next position each time the slot is used, and a string never shrinks: what
+// counts is the memory the strings hold, not the length of their texts.
+TEST(ShardMemory, DoesNotCollectMemoryOverManySmallRequests) {
+    Fixture f(1);
+    auto& lane = f.shard.lane(0);
+    const Args* slot = nullptr;  // the first slot; it comes round every kCap requests
+    for (std::size_t round = 0; round < 40; ++round) {
+        Args args(41, "k");
+        args[0] = "DEL";
+        args[1 + round] = std::string(1500, 'k');
+        for (std::size_t i = 0; i < kCap; ++i) {
+            // Filled in place, as the client thread does.
+            Request* r = lane.requests.try_reserve();
+            ASSERT_NE(r, nullptr);
+            r->args.assign(args.begin(), args.end());
+            lane.requests.publish();
+            if (slot == nullptr) slot = &r->args;
+        }
+        ASSERT_EQ(drain(f.shard), kCap);
+        pop_all(lane.replies);
+        ASSERT_LE(held_bytes(*slot), kMostHeldPerSlot) << "after " << round + 1 << " requests in this slot";
+    }
+}
+
+// A reply slot may still hold the text of an old reply: here the client only
+// reads the bytes, and doesn't move them out.
+TEST(ShardMemory, AReplyDoesNotContainTheOldReplyOfItsSlot) {
+    Fixture f(1);
+    auto& lane = f.shard.lane(0);
+    for (std::size_t i = 0; i < 2 * kCap; ++i) {
+        ASSERT_TRUE(lane.requests.try_push(request(1, i, {"ECHO", std::to_string(i)})));
+        ASSERT_EQ(drain(f.shard), 1u);
+        const Reply* reply = lane.replies.front();
+        ASSERT_NE(reply, nullptr);
+        ASSERT_EQ(reply->bytes, expected({"ECHO", std::to_string(i)}, f.ref)) << "request " << i;
+        lane.replies.pop();
+    }
+}
+
 // ---- run() on its own thread ---------------------------------------------
 
 namespace {

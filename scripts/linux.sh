@@ -5,9 +5,11 @@
 #   scripts/linux.sh asan  [test options]   # address + undefined behavior sanitizer
 #   scripts/linux.sh tsan  [test options]   # thread sanitizer
 #   scripts/linux.sh run   COMMAND...       # release build, then COMMAND
+#   scripts/linux.sh perf  [options]        # profile the server under load (see perf.py)
 #   scripts/linux.sh shell                  # a shell in the container
 #
-# Example: scripts/linux.sh test --gtest_filter='Poller*'
+# Examples: scripts/linux.sh test --gtest_filter='Poller*'
+#           scripts/linux.sh perf --single
 #
 # Needs a running Docker (with OrbStack: `orb start`). The source is mounted
 # read-only and the builds live in the Docker volume myredis-linux-build, so
@@ -25,9 +27,11 @@ docker build -q -t "$image" docker >/dev/null
 
 tty=(); [ -t 0 ] && [ -t 1 ] && tty=(-it)
 # seccomp=unconfined: tsan has to turn off address randomization (setarch -R),
-# which Docker's default profile forbids.
+# which Docker's default profile forbids. PERFMON and SYSLOG: perf, and the names
+# of kernel functions in its reports.
 in_container() {
   docker run --rm --init ${tty[@]+"${tty[@]}"} --security-opt seccomp=unconfined --cap-add SYS_PTRACE \
+    --cap-add PERFMON --cap-add SYSLOG \
     -v "$PWD":/src:ro -v myredis-linux-build:/build -e PYTHONDONTWRITEBYTECODE=1 "$image" "$@"
 }
 
@@ -37,6 +41,10 @@ build() {  # NAME TARGET CMAKE_OPTIONS...
     { cmake -S /src -B "$dir" -G Ninja "$@" && cmake --build "$dir" --target "$target"; } > /tmp/log 2>&1 ||
       { cat /tmp/log; exit 1; }
     grep -A8 "warning:" /tmp/log || true' _ "/build/$name" "$target" "$@"
+}
+
+build_release() {
+  build release myredis -DCMAKE_BUILD_TYPE=RelWithDebInfo -DMYREDIS_BUILD_TESTS=OFF -DMYREDIS_BUILD_BENCH=OFF
 }
 
 case $mode in
@@ -49,8 +57,10 @@ case $mode in
   tsan)  build tsan myredis_tests -DCMAKE_BUILD_TYPE=Debug -DSANITIZER=thread -DMYREDIS_BUILD_BENCH=OFF
          in_container setarch -R /build/tsan/myredis_tests "$@" ;;
   run)   [ $# -ge 1 ] || usage
-         build release myredis -DCMAKE_BUILD_TYPE=RelWithDebInfo -DMYREDIS_BUILD_TESTS=OFF -DMYREDIS_BUILD_BENCH=OFF
+         build_release
          in_container "$@" ;;
+  perf)  build_release
+         in_container python3 /src/scripts/perf.py "$@" ;;
   shell) in_container bash ;;
   *)     usage ;;
 esac

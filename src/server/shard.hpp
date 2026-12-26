@@ -93,6 +93,11 @@ public:
     void stop();
 
 private:
+    // A handled request stays in its slot, so that the next one there reuses its
+    // memory; but only up to this much, or one large request per slot would be
+    // held forever.
+    static constexpr std::size_t kMaxKeptBytes = 4096;
+
     // Lanes are big (two queues of kQueueCapacity slots) and must not move:
     // each sits in its own allocation.
     std::vector<std::unique_ptr<Lane>> lanes_;

@@ -1926,3 +1926,65 @@ At pipeline 1, threads don't help, and the numbers are noisy.
 
 **Next problem:** 3.7 times the CPU for 1.35 times the throughput. And more
 shards can't be tried here: the server and the benchmark share 4 fast cores.
+
+## 2026-12-26: Reuse the request slots, +43% GET at pipeline 100
+
+**Problem:** the threaded server used 3.7 cores for 1.35 times the throughput of
+`--single`. `scripts/linux.sh perf` (new: Linux perf, as a call tree per kind of
+thread) showed why: the shards spent 51% of their CPU time in `free()`, and the
+client threads 47% in `malloc()`, most of it in one atomic compare-and-swap.
+
+**Why so slow:** a request's `args` (a vector of strings) were allocated on a
+client thread and freed on a shard. malloc keeps a small cache per thread, which
+makes a `new` and a `delete` on the same thread cheap. Here one side only takes
+and the other only gives back, so both fall through to glibc's shared lists, and
+the cache line of those lists travels between the cores. (The explanation fits
+the profile; it wasn't tested separately.)
+
+**Change:** the memory never leaves the queue. `SpscQueue` got `try_reserve()` +
+`publish()` and `front()` + `pop()`, which work on an item inside its slot. The
+client thread assigns the new arguments over the old ones, which reuses both the
+vector's array and the strings' blocks.
+
+**Rules that come with it:**
+- `pop()` only after the last use of the item, and of anything that points into
+  it: `views_` are string_views into the slot.
+- Whoever fills a slot must overwrite all of it. `execute()` appends, so the
+  reply's bytes are cleared first.
+- Reused memory grows but never shrinks. 20,000 `SET`s of 100 KB to one key left
+  201 MB in the slots. Now the shard gives a request's memory back if it holds
+  more than 4 KB: 8 MB. It counts `capacity()` of the whole request; `size()`, or
+  each string alone, would miss cases.
+- `v = {}` keeps a vector's memory (it assigns an empty list), and so does
+  `clear()`. `v = std::vector<T>()` frees it.
+- `publish()` and `pop()` need no `fetch_add`: only one thread writes each
+  counter, so a relaxed load and a release store are enough.
+
+**Result** (Linux container on an Apple M4, GET/SET, 100K keys, 3-byte values, 2
+redis-benchmark processes with 25 clients each, 2 shards + 2 client threads,
+median of 4 rounds; measured before the 4 KB limit, which made no measurable
+difference):
+
+| | Before | After | CPU per request |
+|---|---|---|---|
+| GET, pipeline 100 | 9.66M (8.6–9.9) | 13.8M (12.2–14.8) | 395 → 186 ns |
+| SET, pipeline 100 | 9.38M (8.43–9.38) | 14.1M (13.8–15.0) | 422 → 209 ns |
+| GET, pipeline 1 | 499K (467–644) | 547K (515–636) | 3167 → 3033 ns |
+| SET, pipeline 1 | 647K (617–664) | 657K (642–666) | 3433 → 3117 ns |
+
+Against Redis 7.0.15 (no persistence, same machine and load, median of 3 rounds):
+
+| | Redis | `--single` | 2 + 2 | cores (2 + 2) |
+|---|---|---|---|---|
+| GET, pipeline 100 | 4.77M | 7.70M | 14.9M | 2.7 |
+| SET, pipeline 100 | 4.21M | 8.01M | 14.3M | 3.0 |
+| GET, pipeline 16 | 3.44M | 4.76M | 5.42M | 2.0 |
+| SET, pipeline 16 | 3.31M | 5.40M | 6.00M | 2.6 |
+| GET, pipeline 1 | 632K | 609K | 515K | 1.6 |
+| SET, pipeline 1 | 632K | 825K | 669K | 2.1 |
+
+Redis used 1 core. With 4 I/O threads it was no faster in this setup. It also
+does much more per command than this server.
+
+**Next problem:** without pipelining, the threads don't help: 2 + 2 is slower
+than `--single`, with more than twice the CPU.

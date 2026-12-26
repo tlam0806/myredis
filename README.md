@@ -32,6 +32,7 @@ redis-cli -p 6380 ping
 scripts/bench_vs_redis.sh            # compare with real Redis (once GET/SET exist)
 scripts/bench.py                     # thorough: starts the servers, 5 alternating rounds, CPU per request (~8 min)
 scripts/linux.sh test                # build and run the tests on Linux (epoll), in a Docker container; also asan, tsan, run
+scripts/linux.sh perf                # Linux: where each kind of thread spends its CPU time (e.g. --single, --pipeline 1)
 scripts/profile.py                   # macOS: where each thread spends its time under load (~10 s)
 ```
 

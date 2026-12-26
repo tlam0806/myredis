@@ -219,12 +219,12 @@ std::string_view ClientThread::dispatch_impl(int fd, Connection& c) {
             visit_later(fd, c);
             return buffer;
         }
-        Request req;
-        req.conn = fd;
-        req.seq = c.replies.reserve();
-        req.args.assign(args_.begin(), args_.end());   // string_view → string, copies the bytes
-        [[maybe_unused]] const bool pushed = lane.requests.try_push(std::move(req));
-        assert(pushed);
+        Request* req = lane.requests.try_reserve();
+        assert(req != nullptr);
+        req->conn = fd;
+        req->seq = c.replies.reserve();
+        req->args.assign(args_.begin(), args_.end());   // string_view → string, copies the bytes
+        lane.requests.publish();
         should_notify_[shard_index] = true;
         buffer = rest;
     }
@@ -235,17 +235,17 @@ void ClientThread::drain_replies() {
     for (Shard* shard : shards_) {
         Shard::Lane& lane = shard->lane(index_);
         bool popped_any = false;
-        Reply reply;
-        while (lane.replies.try_pop(reply)) {
+        while (Reply* reply = lane.replies.front()) {
             popped_any = true;
             // Always there: a connection stays open while it has commands in
             // flight.
-            auto it = conns_.find(reply.conn);
+            auto it = conns_.find(reply->conn);
             assert(it != conns_.end());
             Connection& conn = it->second;
-            conn.replies.put(reply.seq, std::move(reply.bytes));
+            conn.replies.put(reply->seq, std::move(reply->bytes));
             conn.replies.drain(conn.out);
-            visit_later(reply.conn, conn);
+            visit_later(reply->conn, conn);
+            lane.replies.pop();
         }
         // The shard skips a lane whose reply queue is full, and may have gone
         // to sleep with requests left in it. There is room now.

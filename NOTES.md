@@ -1957,8 +1957,13 @@ vector's array and the strings' blocks.
   each string alone, would miss cases.
 - `v = {}` keeps a vector's memory (it assigns an empty list), and so does
   `clear()`. `v = std::vector<T>()` frees it.
-- `publish()` and `pop()` need no `fetch_add`: only one thread writes each
-  counter, so a relaxed load and a release store are enough.
+- A load and a store are faster than `fetch_add`, and enough when only one
+  thread writes the counter, as in `publish()` and `pop()`. All three are
+  atomic, but `fetch_add` also promises that no other thread writes between its
+  read and its write. On x86 that takes a `lock`ed instruction (typically around
+  20 cycles), while a relaxed load and a release store are plain `mov`s. With
+  two or more writers, load + store would lose updates: there `fetch_add` is
+  needed. (Known costs, not measured here.)
 
 **Result** (Linux container on an Apple M4, GET/SET, 100K keys, 3-byte values, 2
 redis-benchmark processes with 25 clients each, 2 shards + 2 client threads,
@@ -1988,3 +1993,54 @@ does much more per command than this server.
 
 **Next problem:** without pipelining, the threads don't help: 2 + 2 is slower
 than `--single`, with more than twice the CPU.
+
+## 2026-12-26: Skipping needless wakeups: measured and rejected
+
+**Problem:** at pipeline 1 the threaded server is slower than `--single`. The
+profile showed the shards spending 32% of their CPU time in `Poller::wake()`, a
+`write()` system call, often for a client thread that was already awake.
+
+**Idea:** the client thread sets a `sleeping_` flag, and a shard only wakes it
+if the flag is set.
+
+**The trap:** the client thread has to set the flag, *then* check the reply
+queues once more, *then* sleep; the shard pushes the reply, then reads the flag.
+Even so a wakeup can be lost. Each side writes one variable and reads the other,
+and a core may do the read while its own write still waits in its store buffer,
+so both can see the old value. Release/acquire doesn't order a write before a
+later read of another variable (x86 reorders these too). It takes a
+`seq_cst` fence between the two, on both sides.
+
+**Measured** with a prototype (Linux container, GET, 2 shards + 2 client
+threads). Wakeups that found the client thread already awake:
+
+| Load | Requests per wakeup | Already awake |
+|---|---|---|
+| pipeline 1, 2 connections | 1.0 | 13% |
+| pipeline 1, 50 connections | 2.7 | 75% |
+| pipeline 1, 200 connections | 3.3 | 87% |
+| pipeline 16, 50 connections | 24.8 | 92% |
+| pipeline 100, 50 connections | 31.5 | 99% |
+
+Requests per second, median of 5 rounds:
+
+| Load | Now | Skipping | `--single` |
+|---|---|---|---|
+| pipeline 1, 2 connections | 61.5K (52–96) | 62.9K (59–84) | 88.8K (78–186) |
+| pipeline 1, 50 connections | 534K (445–573) | 487K (435–570) | 698K (623–756) |
+| pipeline 1, 200 connections | 838K (797–861) | 848K (817–853) | 785K (427–811) |
+| pipeline 16, 50 connections | 5.42M (5.30–5.71) | 5.68M (4.20–5.80) | 5.18M (4.67–6.14) |
+| pipeline 100, 50 connections | 14.1M (13.3–14.6) | 12.7M (10.9–13.7) | 7.20M (6.80–7.76) |
+
+**Rejected:** most wakeups are needless, but skipping them gains nothing. The
+shards use only 0.5 of the server's 1.7 cores at pipeline 1, so 32% of them is
+little. The only visible difference is at pipeline 100, and it is a loss. (Maybe
+because a needless wakeup makes the next `epoll_wait` return at once, instead of
+letting the thread fall asleep. Not tested.)
+
+**Why threads don't help at pipeline 1:** every request needs its own `read()`
+and `write()`, because each reply goes to another socket, and `--single` pays
+for those too (1,230 ns of CPU per request, against 3,070 for 2 + 2). The
+threaded server adds two handovers between threads, for a lookup that is tiny.
+With 200 connections it keeps up with `--single`, as each wakeup covers more
+requests. Fewer system calls than one per reply would take `io_uring`.

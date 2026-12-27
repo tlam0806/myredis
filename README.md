@@ -18,8 +18,9 @@ work, is in the design log, [NOTES.md](NOTES.md).
   parser that handles requests cut in the middle and pipelining.
 - **Commands:** `PING`, `ECHO`, `GET`, `SET` (`EX`/`PX`), `DEL`, `EXISTS`,
   `EXPIRE`, `TTL`, `INCR`.
-- **Storage:** a Robin Hood hash table that grows a little per operation, with its
-  elements in an object pool and large arrays straight from `mmap`.
+- **Storage:** a Robin Hood hash table with incremental rehashing (a few slots move
+  on each insert, instead of all of them at once), its elements in an object pool,
+  and large arrays straight from `mmap`.
 - **Prefetching:** the single-threaded server runs pipelined commands in groups of
   16, so that their cache misses overlap.
 - **Threads:** a lock-free single-producer single-consumer (SPSC) queue whose slots
@@ -86,7 +87,7 @@ and the threaded server handles overload badly. Both are explained below.
 | Step | Effect |
 |---|---|
 | Robin Hood table instead of `std::unordered_map` | GET at 1M keys: 1.76M → 2.51M/s |
-| Growing a little per operation | longest pause while growing: 38 → 3.6 ms |
+| Incremental rehashing | longest pause while growing: 38 → 3.6 ms |
 | Elements in an object pool, 8-byte slots | memory at 1M keys: 135 → 72 MB (Redis: 73 MB), but GET 12% slower |
 | Prefetching in groups of 16 | GET at 1M keys: +26% |
 | `SET` overwrites the old value in place | SET at 1M keys, 23-byte values: +20% |
@@ -201,7 +202,7 @@ src/
   protocol/resp.*           incremental RESP parser
   store/store.*             keys, values and expiry
   store/hash_table.hpp      Robin Hood hash table
-  store/incremental_hash_table.hpp  grows a little per operation, without a long pause
+  store/incremental_hash_table.hpp  incremental rehashing: grows without a long pause
   store/object_pool.hpp     memory for the table's elements
   server/server.*           single-threaded server: accept, read, write, run commands
   server/handler.*          the commands

@@ -1957,13 +1957,24 @@ vector's array and the strings' blocks.
   each string alone, would miss cases.
 - `v = {}` keeps a vector's memory (it assigns an empty list), and so does
   `clear()`. `v = std::vector<T>()` frees it.
-- A load and a store are faster than `fetch_add`, and enough when only one
-  thread writes the counter, as in `publish()` and `pop()`. All three are
-  atomic, but `fetch_add` also promises that no other thread writes between its
-  read and its write. On x86 that takes a `lock`ed instruction (typically around
-  20 cycles), while a relaxed load and a release store are plain `mov`s. With
-  two or more writers, load + store would lose updates: there `fetch_add` is
-  needed. (Known costs, not measured here.)
+- A load and a store are enough instead of `fetch_add` when only one thread writes
+  the counter, as in `publish()` and `pop()`. All three are atomic, but `fetch_add`
+  also promises that no other thread writes between its read and its write. With two
+  or more writers, load + store would lose updates: there `fetch_add` is needed.
+  An earlier version of this note said load + store is faster. Measured on
+  2026-12-27 (Apple M4, macOS, 100M increments, median of 7), it hardly matters here:
+
+  | | load + store (release) | `fetch_add` (release) |
+  |---|---|---|
+  | one counter | 1.59 ns | 1.60 ns |
+  | one counter, another thread reading it | 1.64 ns | 1.66 ns |
+  | 16 separate counters in turn | 0.29 ns | 0.57 ns |
+
+  On one counter each increment waits for the previous one, which hides the
+  difference. A GET takes about 186 ns of CPU, so the queue wouldn't show it either.
+  On x86 `fetch_add` takes a `lock`ed instruction (typically around 20 cycles), while
+  a relaxed load and a release store are plain `mov`s, so the gap should be bigger
+  there. Not measured.
 
 **Result** (Linux container on an Apple M4, GET/SET, 100K keys, 3-byte values, 2
 redis-benchmark processes with 25 clients each, 2 shards + 2 client threads,

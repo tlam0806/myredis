@@ -107,11 +107,11 @@ Low-level details we ran into while building this. Most have their full story in
   pointer. A load happens when the value is used. So a prefetch pass can return
   `&element->value` without waiting for the element to arrive. In the same way,
   `sizeof(*p)` never touches `*p`.
-- **With a single writer, `load` + `store` beats `fetch_add`.** All three are atomic,
-  but `fetch_add` also promises that no other thread writes in between. On x86 that
-  takes a `lock`ed instruction, while a relaxed load and a release store are plain
-  `mov`s. With two writers, load + store would lose updates. (Known costs, not
-  measured here.)
+- **With a single writer, `load` + `store` can replace `fetch_add`,** but on an M4 it
+  gains almost nothing: 1.59 against 1.60 ns on one counter, and 0.29 against 0.57 ns
+  when the increments don't wait for each other. On x86, where `fetch_add` needs a
+  `lock`ed instruction, the gap should be bigger (not measured). With two writers,
+  load + store would lose updates.
 - **`s = view` reuses the string's buffer; `s = std::string(view)` doesn't.** The
   second allocates a new buffer and frees the old one, even though it moves. Fixing
   that gave +20% SET at 1M keys with 23-byte values.

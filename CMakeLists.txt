@@ -63,6 +63,11 @@ add_executable(myredis src/main.cpp)
 target_link_libraries(myredis PRIVATE myredis_core)
 myredis_warnings(myredis)
 
+# Latency at a fixed load: a client only, no dependencies. scripts/latency.py runs it.
+add_executable(myredis_bench_latency EXCLUDE_FROM_ALL bench/bench_latency.cpp)
+target_link_libraries(myredis_bench_latency PRIVATE Threads::Threads)
+myredis_warnings(myredis_bench_latency)
+
 # ---- dependencies ---------------------------------------------------------
 include(FetchContent)
 

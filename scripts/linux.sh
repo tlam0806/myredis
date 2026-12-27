@@ -6,6 +6,7 @@
 #   scripts/linux.sh tsan  [test options]   # thread sanitizer
 #   scripts/linux.sh run   COMMAND...       # release build, then COMMAND
 #   scripts/linux.sh perf  [options]        # profile the server under load (see perf.py)
+#   scripts/linux.sh latency [options]      # p99, p99.9 at fixed loads (see latency.py)
 #   scripts/linux.sh shell                  # a shell in the container
 #
 # Examples: scripts/linux.sh test --gtest_filter='Poller*'
@@ -43,8 +44,8 @@ build() {  # NAME TARGET CMAKE_OPTIONS...
     grep -A8 "warning:" /tmp/log || true' _ "/build/$name" "$target" "$@"
 }
 
-build_release() {
-  build release myredis -DCMAKE_BUILD_TYPE=RelWithDebInfo -DMYREDIS_BUILD_TESTS=OFF -DMYREDIS_BUILD_BENCH=OFF
+build_release() {  # [TARGET]
+  build release "${1:-myredis}" -DCMAKE_BUILD_TYPE=RelWithDebInfo -DMYREDIS_BUILD_TESTS=OFF -DMYREDIS_BUILD_BENCH=OFF
 }
 
 case $mode in
@@ -61,6 +62,9 @@ case $mode in
          in_container "$@" ;;
   perf)  build_release
          in_container python3 /src/scripts/perf.py "$@" ;;
+  latency)
+         build_release; build_release myredis_bench_latency
+         in_container python3 /src/scripts/latency.py "$@" ;;
   shell) in_container bash ;;
   *)     usage ;;
 esac

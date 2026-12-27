@@ -99,48 +99,85 @@ with the version just before, so they can't be multiplied together.
 
 ## What we learned
 
-### Memory
-- **Cache misses decide the speed once the data is big.** The new hash table was
-  no faster than `std::unordered_map` with 1K keys, and clearly faster with 1M.
-  A benchmark with one data size shows only half of that.
-- **Every choice of layout is a trade.** The object pool halved the memory, and
-  added a cache miss to every lookup. Prefetching then hid that miss.
-- **`free` doesn't mean the memory goes back to the OS,** and on another thread it
-  isn't cheap. Shards spent 51% of their CPU time freeing what client threads had
-  allocated, until the memory stayed in the queue.
-- **Reused memory grows and never shrinks** unless something limits it: 201 MB
-  stayed behind after large requests, 8 MB with a limit.
+Low-level details we ran into while building this. Most have their full story in
+[NOTES.md](NOTES.md).
 
-### Threads
-- **More threads can be slower.** The first threaded server had about half the
-  throughput of the single-threaded one: it made one system call per reply to wake
-  the other thread. Batching the wakeups fixed most of it.
-- **Handing work over has a price.** Without pipelining, passing a request to
-  another thread and back costs more than the lookup itself.
-- **Release/acquire isn't always enough.** When two threads each write one variable
-  and then read the other's, both can miss the write, and a wakeup is lost. That
-  takes a `seq_cst` fence on both sides.
-- **A signal handler must not take a lock:** it may have interrupted the very
-  thread that holds it.
+### C++
+- **`&p->value` doesn't read `*p` from memory.** It only adds an offset to the
+  pointer. A load happens when the value is used. So a prefetch pass can return
+  `&element->value` without waiting for the element to arrive. In the same way,
+  `sizeof(*p)` never touches `*p`.
+- **With a single writer, `load` + `store` beats `fetch_add`.** All three are atomic,
+  but `fetch_add` also promises that no other thread writes in between. On x86 that
+  takes a `lock`ed instruction, while a relaxed load and a release store are plain
+  `mov`s. With two writers, load + store would lose updates. (Known costs, not
+  measured here.)
+- **`s = view` reuses the string's buffer; `s = std::string(view)` doesn't.** The
+  second allocates a new buffer and frees the old one, even though it moves. Fixing
+  that gave +20% SET at 1M keys with 23-byte values.
+- **`v = {}` and `v.clear()` keep a vector's memory.** `v = std::vector<T>()` frees
+  it. To know what a reused object really holds, count `capacity()`, not `size()`.
+- **A 23rd byte costs a cache miss.** libc++ keeps strings of up to 22 bytes inside
+  the object, and longer ones on the heap: +60 ns per GET at 1M keys.
+- **`optional<T>` of 8 bytes takes 16:** one byte for the flag, seven of padding. A
+  special value (`TimePoint::max()`) takes none.
+- **`&&` can hide a cost.** `expires_at && *expires_at <= now()` never read the clock
+  for keys without an expiry. Rewritten as one comparison, it always did: GET got
+  37% slower, and every test still passed.
+- **Arguments are built before the call.** `try_emplace(key, std::string(v))` pays
+  for the string even when the key exists. Passing the `string_view` doesn't.
+- **`std::vector<Shard>` doesn't compile if a `Shard` can't be moved,** even after
+  `reserve()`: the code that moves elements must compile even if it never runs.
+
+### CPU and memory
+- **A core can read before its own earlier write is visible to others,** because the
+  write waits in a store buffer. Two threads that each write one variable and then
+  read the other's can both see the old value, on x86 too. Release/acquire doesn't
+  prevent it; a `seq_cst` fence on both sides does. This is how a wakeup gets lost.
+- **`free` on another thread is expensive.** malloc's per-thread cache only helps
+  when the same thread allocates and frees. Client threads only allocated and shards
+  only freed, and `free` took 51% of the shards' CPU time.
+- **Apple's cache line is 128 bytes, but libc++ says 64.** Two atomics 64 bytes apart
+  would still share a line and slow each other down (false sharing).
+- **Prefetch the object's last byte, not the next line.** A 56-byte element crosses
+  a line 6 times out of 16. Prefetching the last byte loads a second line only then.
+- **A chain of pointers is prefetched one link per pass.** Slot, element and value
+  each hold the address of the next, so the next address is only known once the
+  previous one has arrived.
+- **`hash & (capacity - 1)` instead of `%` only helps in cache.** It saved about 8%
+  at 1K keys, and nothing clear at 1M, where waiting for memory hides the division.
+
+### Operating system
+- **`free` gives memory back to malloc, not to the OS.** On macOS, 137 MB of old
+  tables stayed in the process. `munmap` gives it back at once.
+- **`mmap` works in whole pages** (16 KB on this Mac), and the first write to each
+  one costs a page fault, about 0.5 µs. Using it for tiny tables took 157 MB instead
+  of 9.5 MB.
+- **Level-triggered means "there is data", edge-triggered "new data arrived".** With
+  edge-triggered reads you must read until `EAGAIN`, or both sides can wait forever.
+  With level-triggered you may stop after a short read and save a system call.
+- **A signal handler can deadlock a thread with itself,** by taking a mutex that the
+  interrupted thread already holds. Ours only sets an atomic flag.
+- **A virtual machine is not as slow as we expected.** When the guest has the same
+  CPU architecture as the host, nearly all its instructions run directly on the CPU,
+  and a system call goes to the guest's own kernel without leaving the VM. The extra
+  cost is in the cases that need the host, such as waking a sleeping virtual CPU, and
+  in address translation, which has a second level. In our Linux VM, `--single`
+  answered 6.4M GETs/s, against 3.3M directly on macOS: the operating system mattered
+  more than the VM. (The VM's own cost was not measured.)
+- **A container is not a virtual machine.** It is a normal process with its own view
+  of the system, on the host's kernel. Linux containers need a Linux kernel, so on a
+  Mac they run inside a VM.
 
 ### Measuring
-- **Throughput is not latency.** With deep pipelines the threaded server has
-  about twice the throughput, and a worse p99 at every load that one thread can
-  handle.
-- **p99 hides rare pauses.** The 38 ms pause while the table grew was invisible in
-  p99, and obvious in the maximum.
-- **A benchmark that waits for replies hides overload.** `redis-benchmark` slows
-  down together with the server. Sending at a fixed rate showed a collapse that it
-  never had.
-- **Suspect the benchmark first.** The first latency runs gave a p99 of 2 ms or more
-  for every server, Redis included: the load generator was sharing CPUs with the
-  server, and with itself. macOS also hid all scaling: even separate servers didn't
-  add up.
-- **Compare two builds in alternating rounds.** Measured one after the other, the
-  machine's drift produced a 3–9% loss that didn't exist.
-- **Good ideas can fail.** 75% of the wakeups without pipelining were needless
-  (GET, 50 connections), yet skipping them gained nothing, so that change was
-  dropped.
+- **`redis-benchmark` hides overload,** because it waits for replies. The same
+  server did 14M requests/s there, and collapsed at 9M/s sent at a fixed rate.
+- **p99 hides rare pauses.** Doubling the table stopped the server for 38 ms, and
+  only the maximum showed it.
+- **Check that the test itself can scale.** On macOS, three servers that share
+  nothing were no faster in total than one.
+- **Compare two builds in alternating rounds.** One after the other, the machine's
+  drift showed a 3–9% loss that didn't exist.
 
 ## What is missing
 

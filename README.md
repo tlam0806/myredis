@@ -147,9 +147,6 @@ Low-level details we ran into while building this. Most have their full story in
 - **`mmap` works in whole pages** (16 KB on this Mac), and the first write to each
   one costs a page fault, about 0.5 µs. Using it for tiny tables took 157 MB instead
   of 9.5 MB.
-- **Level-triggered means "there is data", edge-triggered "new data arrived".** With
-  edge-triggered reads you must read until `EAGAIN`, or both sides can wait forever.
-  With level-triggered you may stop after a short read and save a system call.
 - **A signal handler can deadlock a thread with itself,** by taking a mutex that the
   interrupted thread already holds. Ours only sets an atomic flag.
 - **A virtual machine is not as slow as we expected.** When the guest has the same

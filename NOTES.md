@@ -1121,11 +1121,11 @@ issues loads for the next keys, so the misses of a group overlap.
 **Results:**
 
 Machine: Apple M4, 10 cores, macOS 26.5.1. 50 clients, 3-byte values, median
-of 5 rounds. "Before" is `d3228b7` (previous entry), run as the baseline in the
+of 5 rounds. "Before" is `d26561c` (previous entry), run as the baseline in the
 same rounds as the new build, the order reversed every round:
 
 ```sh
-scripts/bench.py --servers myredis --baseline <d3228b7 build>/build/release/myredis
+scripts/bench.py --servers myredis --baseline <d26561c build>/build/release/myredis
 ```
 
 | Keys | Pipeline | Command | req/s before → **now** | change | min–max overlap | p99 (ms) | CPU code (ns/req) |
@@ -1237,11 +1237,11 @@ comparing only because this prefetch seems to help.
 **Results:**
 
 Machine: Apple M4, 10 cores, macOS 26.5.1. 50 clients, 3-byte values, median
-of 5 rounds, the baseline (`435b327`, the previous entry) and the new build
+of 5 rounds, the baseline (`61c6648`, the previous entry) and the new build
 alternating in the same rounds:
 
 ```sh
-scripts/bench.py --servers myredis --baseline <435b327 build>/build/release/myredis
+scripts/bench.py --servers myredis --baseline <61c6648 build>/build/release/myredis
 ```
 
 | Keys | Pipeline | Command | req/s before → now | change | min–max overlap | p99 (ms) | CPU code (ns/req) |
@@ -1351,11 +1351,11 @@ knows whether the key exists: every overwrite would malloc and free it again.
 **Results:**
 
 Machine: Apple M4, 10 cores, macOS 26.5.1. 50 clients, 23-byte values, median
-of 5 rounds, the baseline (`d022b54`, the previous entry) and the new build
+of 5 rounds, the baseline (`c318a63`, the previous entry) and the new build
 alternating in the same rounds:
 
 ```sh
-scripts/bench.py --servers myredis --baseline <d022b54 build>/build/release/myredis \
+scripts/bench.py --servers myredis --baseline <c318a63 build>/build/release/myredis \
     --configs 1M:100,100K:100 --no-growth --value-size 23
 ```
 
@@ -1445,11 +1445,11 @@ and the run:
 **Results:**
 
 Machine: Apple M4, 10 cores, macOS 26.5.1. 50 clients, median of 5 rounds,
-pipeline 100, the baseline (`038da92`, the previous entry) and the new build
+pipeline 100, the baseline (`1dfe671`, the previous entry) and the new build
 alternating in the same rounds:
 
 ```sh
-scripts/bench.py --servers myredis --baseline <038da92 build>/build/release/myredis \
+scripts/bench.py --servers myredis --baseline <1dfe671 build>/build/release/myredis \
     --configs 1M:100,100K:100 --no-growth --value-size 23   # also 1024 and 3
 ```
 
@@ -1549,7 +1549,7 @@ of 5 rounds, baseline and new build alternating in the same rounds:
 scripts/bench.py --servers myredis --baseline <baseline build>/build/release/myredis --no-growth
 ```
 
-Step 1 (baseline `05d24f9`):
+Step 1 (baseline `d7e57a7`):
 
 | Keys | Pipeline | Command | req/s before → now | change | min–max overlap | CPU code (ns/req) |
 |---|---|---|---|---|---|---|
@@ -1559,7 +1559,7 @@ Step 1 (baseline `05d24f9`):
 | 100K | 100 | GET | 2.34M → 2.32M | −0.9% | yes | 181 → 182 |
 | 1M | 100 | GET | 2.48M → 2.48M | +0.0% | yes | 180 → 182 |
 
-Steps 2 and 3 (baseline: `05d24f9` plus step 1):
+Steps 2 and 3 (baseline: `d7e57a7` plus step 1):
 
 | Keys | Pipeline | Command | req/s before → now | change | min–max overlap | CPU code (ns/req) | CPU kernel (ns/req) |
 |---|---|---|---|---|---|---|---|

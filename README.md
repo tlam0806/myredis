@@ -130,20 +130,14 @@ Low-level details we ran into while building this. Most have their full story in
   `reserve()`: the code that moves elements must compile even if it never runs.
 
 ### CPU and memory
-- **A core can read before its own earlier write is visible to others,** because the
-  write waits in a store buffer. Two threads that each write one variable and then
-  read the other's can both see the old value, on x86 too. Release/acquire doesn't
-  prevent it; a `seq_cst` fence on both sides does. This is how a wakeup gets lost.
+- **A cache miss costs far more than normal computation,** so extra work that avoids
+  one is worth it. Checking several neighbouring slots is cheaper than following one
+  pointer to a new place in memory. Prefetching in groups hashes every key twice and
+  walks its slots twice, and still gave +26% GET at 1M keys, because the CPU no
+  longer waits for one miss at a time.
 - **`free` on another thread is expensive.** malloc's per-thread cache only helps
   when the same thread allocates and frees. Client threads only allocated and shards
   only freed, and `free` took 51% of the shards' CPU time.
-- **Apple's cache line is 128 bytes, but libc++ says 64.** Two atomics 64 bytes apart
-  would still share a line and slow each other down (false sharing).
-- **Prefetch the object's last byte, not the next line.** A 56-byte element crosses
-  a line 6 times out of 16. Prefetching the last byte loads a second line only then.
-- **A chain of pointers is prefetched one link per pass.** Slot, element and value
-  each hold the address of the next, so the next address is only known once the
-  previous one has arrived.
 - **`hash & (capacity - 1)` instead of `%` only helps in cache.** It saved about 8%
   at 1K keys, and nothing clear at 1M, where waiting for memory hides the division.
 
